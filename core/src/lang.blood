@@ -1,0 +1,305 @@
+/// Table-driven language definitions (~40 popular languages) and lockfile detection.
+namespace btok_core.lang
+
+pub struct LangSpec {
+    id: u64,
+    name: str,
+    line1: str,
+    line2: str,
+    block_start: str,
+    block_end: str,
+    nested: bool,
+    triple_quotes: bool,
+    hash_line_only_start: bool,
+}
+
+/// Sentinel id for unrecognized text files.
+pub const UNKNOWN_ID: u64 = 0
+
+/// Default spec used when a file is plain text or unknown.
+pub fn unknown_spec() -> LangSpec {
+    LangSpec {
+        id: UNKNOWN_ID,
+        name: "Text",
+        line1: "",
+        line2: "",
+        block_start: "",
+        block_end: "",
+        nested: false,
+        triple_quotes: false,
+        hash_line_only_start: false,
+    }
+}
+
+/// Return the lowercase ASCII version of `s`.
+pub fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Extract basename (after last '/' or '\\').
+pub fn basename(path: str) -> str {
+    let last: u64 = 0
+    let found = false
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 47 || b == 92 {
+            last = i + 1
+            found = true
+        }
+    }
+    if found {
+        let out = std.bytes.Bytes.with_capacity(path.len() - last)
+        for i in last..path.len() {
+            out.push_byte(path.byte(i))
+        }
+        out.to_str() ?? ""
+    } else {
+        path.clone()
+    }
+}
+
+/// Extract lowercase file extension without leading dot, or "" if none.
+pub fn extension(path: str) -> str {
+    let name = basename(path)
+    let dot: u64 = 0
+    let found = false
+    for i in 0..name.len() {
+        if name.byte(i) == 46 {
+            dot = i
+            found = true
+        }
+    }
+    if !found || dot == 0 || dot + 1 >= name.len() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(name.len() - dot - 1)
+    for i in (dot + 1)..name.len() {
+        let b = name.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Return true if `path` is a common package-manager lockfile.
+pub fn is_lockfile(path: str) -> bool {
+    let name = lower_ascii(basename(path))
+    match name {
+        "package-lock.json" => true,
+        "pnpm-lock.yaml" => true,
+        "yarn.lock" => true,
+        "bun.lock" => true,
+        "bun.lockb" => true,
+        "cargo.lock" => true,
+        "poetry.lock" => true,
+        "uv.lock" => true,
+        "pipfile.lock" => true,
+        "gemfile.lock" => true,
+        "composer.lock" => true,
+        "go.sum" => true,
+        "flake.lock" => true,
+        "mix.lock" => true,
+        "pubspec.lock" => true,
+        "podfile.lock" => true,
+        "package.lock" => true,
+        _ => false,
+    }
+}
+
+fn c_style(id: u64, name: str, nested: bool) -> LangSpec {
+    LangSpec {
+        id: id,
+        name: name.clone(),
+        line1: "//",
+        line2: "",
+        block_start: "/*",
+        block_end: "*/",
+        nested: nested,
+        triple_quotes: false,
+        hash_line_only_start: false,
+    }
+}
+
+fn hash_style(id: u64, name: str, triple_quotes: bool) -> LangSpec {
+    LangSpec {
+        id: id,
+        name: name.clone(),
+        line1: "#",
+        line2: "",
+        block_start: "",
+        block_end: "",
+        nested: false,
+        triple_quotes: triple_quotes,
+        hash_line_only_start: false,
+    }
+}
+
+fn no_comments(id: u64, name: str) -> LangSpec {
+    LangSpec {
+        id: id,
+        name: name.clone(),
+        line1: "",
+        line2: "",
+        block_start: "",
+        block_end: "",
+        nested: false,
+        triple_quotes: false,
+        hash_line_only_start: false,
+    }
+}
+
+/// Detect a language spec from a file path. Returns None for unknown extensions.
+pub fn detect(path: str) -> Option<LangSpec> {
+    let base = lower_ascii(basename(path))
+    match base {
+        "dockerfile" => { return .Some(hash_style(30, "Dockerfile", false)) }
+        "makefile" => { return .Some(hash_style(31, "Makefile", false)) }
+        "gnumakefile" => { return .Some(hash_style(31, "Makefile", false)) }
+        "cmakelists.txt" => { return .Some(hash_style(32, "CMake", false)) }
+        "gemfile" => { return .Some(hash_style(8, "Ruby", false)) }
+        "rakefile" => { return .Some(hash_style(8, "Ruby", false)) }
+        "justfile" => { return .Some(hash_style(31, "Just", false)) }
+        _ => ()
+    }
+    if base.starts_with("dockerfile.") {
+        return .Some(hash_style(30, "Dockerfile", false))
+    }
+
+    let ext = extension(path)
+    match ext {
+        "blood" => .Some(LangSpec {
+            id: 1, name: "Blood", line1: "//", line2: "",
+            block_start: "", block_end: "", nested: false,
+            triple_quotes: false, hash_line_only_start: false,
+        }),
+        "ts" | "mts" | "cts" => .Some(c_style(2, "TypeScript", false)),
+        "tsx" => .Some(c_style(3, "TSX", false)),
+        "js" | "mjs" | "cjs" => .Some(c_style(4, "JavaScript", false)),
+        "jsx" => .Some(c_style(5, "JSX", false)),
+        "py" | "pyi" | "pyw" => .Some(hash_style(6, "Python", true)),
+        "go" => .Some(c_style(7, "Go", false)),
+        "rb" | "rake" | "gemspec" => .Some(hash_style(8, "Ruby", false)),
+        "rs" => .Some(c_style(9, "Rust", true)),
+        "java" => .Some(c_style(10, "Java", false)),
+        "kt" | "kts" => .Some(c_style(11, "Kotlin", true)),
+        "swift" => .Some(c_style(12, "Swift", true)),
+        "c" => .Some(c_style(13, "C", false)),
+        "h" => .Some(c_style(14, "C Header", false)),
+        "cc" | "cpp" | "cxx" => .Some(c_style(15, "C++", false)),
+        "hh" | "hpp" | "hxx" => .Some(c_style(16, "C++ Header", false)),
+        "cs" => .Some(c_style(17, "C#", false)),
+        "zig" => .Some(LangSpec {
+            id: 18, name: "Zig", line1: "//", line2: "",
+            block_start: "", block_end: "", nested: false,
+            triple_quotes: false, hash_line_only_start: false,
+        }),
+        "lua" => .Some(LangSpec {
+            id: 19, name: "Lua", line1: "--", line2: "",
+            block_start: "--[[", block_end: "]]", nested: false,
+            triple_quotes: false, hash_line_only_start: false,
+        }),
+        "sh" | "bash" | "zsh" | "ksh" => .Some(hash_style(20, "Shell", false)),
+        "fish" => .Some(hash_style(21, "Fish", false)),
+        "ps1" | "psm1" => .Some(LangSpec {
+            id: 22, name: "PowerShell", line1: "#", line2: "",
+            block_start: "<#", block_end: "#>", nested: false,
+            triple_quotes: false, hash_line_only_start: false,
+        }),
+        "html" | "htm" => .Some(LangSpec {
+            id: 23, name: "HTML", line1: "", line2: "",
+            block_start: "<!--", block_end: "-->", nested: false,
+            triple_quotes: false, hash_line_only_start: false,
+        }),
+        "xml" | "svg" => .Some(LangSpec {
+            id: 24, name: "XML", line1: "", line2: "",
+            block_start: "<!--", block_end: "-->", nested: false,
+            triple_quotes: false, hash_line_only_start: false,
+        }),
+        "css" => .Some(LangSpec {
+            id: 25, name: "CSS", line1: "", line2: "",
+            block_start: "/*", block_end: "*/", nested: false,
+            triple_quotes: false, hash_line_only_start: false,
+        }),
+        "scss" | "sass" | "less" => .Some(c_style(26, "SCSS", false)),
+        "json" | "jsonc" => {
+            if ext == "jsonc" {
+                .Some(c_style(27, "JSON", false))
+            } else {
+                .Some(no_comments(27, "JSON"))
+            }
+        },
+        "yaml" | "yml" => .Some(hash_style(28, "YAML", false)),
+        "toml" => .Some(hash_style(29, "TOML", false)),
+        "md" | "mdx" | "markdown" => .Some(no_comments(33, "Markdown")),
+        "sql" => .Some(LangSpec {
+            id: 34, name: "SQL", line1: "--", line2: "",
+            block_start: "/*", block_end: "*/", nested: false,
+            triple_quotes: false, hash_line_only_start: false,
+        }),
+        "graphql" | "gql" => .Some(hash_style(35, "GraphQL", false)),
+        "proto" => .Some(c_style(36, "Protobuf", false)),
+        "nix" => .Some(LangSpec {
+            id: 37, name: "Nix", line1: "#", line2: "",
+            block_start: "/*", block_end: "*/", nested: false,
+            triple_quotes: false, hash_line_only_start: false,
+        }),
+        "ex" | "exs" => .Some(hash_style(38, "Elixir", true)),
+        "erl" | "hrl" => .Some(LangSpec {
+            id: 39, name: "Erlang", line1: "%", line2: "",
+            block_start: "", block_end: "", nested: false,
+            triple_quotes: false, hash_line_only_start: false,
+        }),
+        "hs" | "lhs" => .Some(LangSpec {
+            id: 40, name: "Haskell", line1: "--", line2: "",
+            block_start: "{-", block_end: "-}", nested: true,
+            triple_quotes: false, hash_line_only_start: false,
+        }),
+        "ml" | "mli" => .Some(LangSpec {
+            id: 41, name: "OCaml", line1: "", line2: "",
+            block_start: "(*", block_end: "*)", nested: true,
+            triple_quotes: false, hash_line_only_start: false,
+        }),
+        "scala" | "sc" => .Some(c_style(42, "Scala", true)),
+        "php" => .Some(LangSpec {
+            id: 43, name: "PHP", line1: "//", line2: "#",
+            block_start: "/*", block_end: "*/", nested: false,
+            triple_quotes: false, hash_line_only_start: false,
+        }),
+        "r" => .Some(hash_style(44, "R", false)),
+        "vim" => .Some(LangSpec {
+            id: 45, name: "Vimscript", line1: "\"", line2: "",
+            block_start: "", block_end: "", nested: false,
+            triple_quotes: false, hash_line_only_start: false,
+        }),
+        "vue" | "svelte" | "astro" => .Some(LangSpec {
+            id: 46, name: "Component", line1: "", line2: "",
+            block_start: "<!--", block_end: "-->", nested: false,
+            triple_quotes: false, hash_line_only_start: false,
+        }),
+        "txt" | "rst" | "adoc" => .Some(no_comments(47, "Text")),
+        "lock" => .Some(no_comments(48, "Lockfile")),
+        "tf" | "hcl" => .Some(LangSpec {
+            id: 49, name: "HCL", line1: "#", line2: "//",
+            block_start: "/*", block_end: "*/", nested: false,
+            triple_quotes: false, hash_line_only_start: false,
+        }),
+        _ => .None,
+    }
+}
+
+/// Detect a language spec, falling back to plain Text for unknown files.
+pub fn detect_or_text(path: str) -> LangSpec {
+    detect(path) ?? unknown_spec()
+}

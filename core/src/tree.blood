@@ -1,0 +1,331 @@
+/// Report aggregation, `--top N`, `--tree` directory rollup, `%Ctx`, and `--budget` parsing.
+namespace btok_core.tree
+
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 200000
+
+@derive(std.Json)
+pub struct FileRecord {
+    path: str,
+    lang: str,
+    code: u64,
+    comment: u64,
+    blank: u64,
+    total: u64,
+    tokens: u64,
+    is_lockfile: bool,
+}
+
+@derive(std.Json)
+pub struct LangSummary {
+    name: str,
+    files: u64,
+    code: u64,
+    comment: u64,
+    blank: u64,
+    tokens: u64,
+}
+
+@derive(std.Json)
+pub struct TreeNode {
+    path: str,
+    name: str,
+    files: u64,
+    code: u64,
+    comment: u64,
+    blank: u64,
+    tokens: u64,
+    depth: u64,
+}
+
+pub struct ReportOptions {
+    mode: str,
+    context_window: u64,
+    budget: Option<u64>,
+    top_n: u64,
+    show_tree: bool,
+}
+
+pub fn ReportOptions.default() -> ReportOptions {
+    ReportOptions {
+        mode: "~est",
+        context_window: DEFAULT_CONTEXT_WINDOW,
+        budget: .None,
+        top_n: 0,
+        show_tree: false,
+    }
+}
+
+@derive(std.Json)
+pub struct Report {
+    mode: str,
+    context_window: u64,
+    has_budget: bool,
+    budget: u64,
+    budget_passed: bool,
+    total_files: u64,
+    total_code: u64,
+    total_comment: u64,
+    total_blank: u64,
+    total_tokens: u64,
+    langs: Vec<LangSummary>,
+    top_files: Vec<FileRecord>,
+    tree_nodes: Vec<TreeNode>,
+}
+
+/// Parse human-readable token counts like "200k", "128K", "1.5m", "100000", "100_000".
+pub fn parse_token_count(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let mult: u64 = 1
+    let body_end = trimmed.len()
+    let last = trimmed.byte(trimmed.len() - 1)
+    if last == 107 || last == 75 {
+        mult = 1000
+        body_end -= 1
+    } else if last == 109 || last == 77 {
+        mult = 1000000
+        body_end -= 1
+    }
+    if body_end == 0 {
+        return .None
+    }
+
+    let int_part: u64 = 0
+    let frac_part: u64 = 0
+    let frac_div: u64 = 1
+    let seen_dot = false
+    let seen_digit = false
+
+    for i in 0..body_end {
+        let b = trimmed.byte(i)
+        if b == 95 {
+            continue
+        }
+        if b == 46 {
+            if seen_dot || mult == 1 {
+                return .None
+            }
+            seen_dot = true
+            continue
+        }
+        if b < 48 || b > 57 {
+            return .None
+        }
+        seen_digit = true
+        let d = (b - 48).to_u64()
+        if !seen_dot {
+            int_part = int_part * 10 + d
+        } else if frac_div < 1000000 {
+            frac_part = frac_part * 10 + d
+            frac_div *= 10
+        }
+    }
+
+    if !seen_digit {
+        return .None
+    }
+    let res = int_part * mult + (frac_part * mult) / frac_div
+    .Some(res)
+}
+
+/// Format percent-of-context to 1 decimal place (e.g., "40.6%").
+pub fn format_pct(tokens: u64, window: u64) -> str {
+    if window == 0 {
+        return "0.0%"
+    }
+    let tenths = (tokens * 1000 + (window / 2)) / window
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "$whole.$frac%"
+}
+
+/// Format token/line count compactly (e.g., 950 -> "950", 12450 -> "12.5k", 1500000 -> "1.5m").
+pub fn format_compact(n: u64) -> str {
+    if n < 1000 {
+        return "$n"
+    }
+    if n < 1000000 {
+        let tenths = (n + 50) / 100
+        let whole = tenths / 10
+        let frac = tenths % 10
+        return "$whole.${frac}k"
+    }
+    let tenths = (n + 50000) / 100000
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "$whole.${frac}m"
+}
+
+fn dir_parent(path: str) -> str {
+    let last: u64 = 0
+    let found = false
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 47 || b == 92 {
+            last = i
+            found = true
+        }
+    }
+    if !found || last == 0 {
+        return "."
+    }
+    let out = std.bytes.Bytes.with_capacity(last)
+    for i in 0..last {
+        out.push_byte(path.byte(i))
+    }
+    out.to_str() ?? "."
+}
+
+fn count_slashes(path: str) -> u64 {
+    if path == "." {
+        return 0
+    }
+    let c: u64 = 1
+    for i in 0..path.len() {
+        if path.byte(i) == 47 {
+            c += 1
+        }
+    }
+    c
+}
+
+/// Build an aggregated Report from scanned FileRecords.
+/// Uses `sip_key` to seed SecureMap for untrusted repo paths/directories.
+pub fn build_report(records: Vec<FileRecord>, opts: ReportOptions, sip_key: std.crypto.SipKey) -> Report {
+    let lang_map = std.SecureMap.with_key<str, LangSummary>(sip_key)
+    let dir_map = std.SecureMap.with_key<str, TreeNode>(sip_key)
+
+    let total_files: u64 = 0
+    let total_code: u64 = 0
+    let total_comment: u64 = 0
+    let total_blank: u64 = 0
+    let total_tokens: u64 = 0
+
+    for rec in records {
+        total_files += 1
+        total_code += rec.code
+        total_comment += rec.comment
+        total_blank += rec.blank
+        total_tokens += rec.tokens
+
+        if lang_map.get_cloned(rec.lang) is .Some(prev) {
+            lang_map.insert(rec.lang.clone(), LangSummary {
+                name: prev.name,
+                files: prev.files + 1,
+                code: prev.code + rec.code,
+                comment: prev.comment + rec.comment,
+                blank: prev.blank + rec.blank,
+                tokens: prev.tokens + rec.tokens,
+            })
+        } else {
+            lang_map.insert(rec.lang.clone(), LangSummary {
+                name: rec.lang.clone(),
+                files: 1,
+                code: rec.code,
+                comment: rec.comment,
+                blank: rec.blank,
+                tokens: rec.tokens,
+            })
+        }
+
+        if opts.show_tree {
+            let dir = dir_parent(rec.path)
+            if dir_map.get_cloned(dir) is .Some(prev) {
+                dir_map.insert(dir.clone(), TreeNode {
+                    path: prev.path,
+                    name: prev.name,
+                    files: prev.files + 1,
+                    code: prev.code + rec.code,
+                    comment: prev.comment + rec.comment,
+                    blank: prev.blank + rec.blank,
+                    tokens: prev.tokens + rec.tokens,
+                    depth: prev.depth,
+                })
+            } else {
+                let dname = btok_core.lang.basename(dir)
+                let depth = count_slashes(dir)
+                dir_map.insert(dir.clone(), TreeNode {
+                    path: dir,
+                    name: dname,
+                    files: 1,
+                    code: rec.code,
+                    comment: rec.comment,
+                    blank: rec.blank,
+                    tokens: rec.tokens,
+                    depth: depth,
+                })
+            }
+        }
+    }
+
+    let langs = Vec.new<LangSummary>()
+    for k in lang_map.keys() {
+        if lang_map.get_cloned(k) is .Some(s) {
+            langs.push(move s)
+        }
+    }
+    langs.sort_by { a, b =>
+        if a.tokens > b.tokens { .Less }
+        else if a.tokens < b.tokens { .Greater }
+        else if a.name < b.name { .Less }
+        else if a.name > b.name { .Greater }
+        else { .Equal }
+    }
+
+    let top_files = Vec.new<FileRecord>()
+    if opts.top_n > 0 {
+        let sorted = Vec.with_capacity<FileRecord>(records.len())
+        for r in records {
+            sorted.push(r.clone())
+        }
+        sorted.sort_by { a, b =>
+            if a.tokens > b.tokens { .Less }
+            else if a.tokens < b.tokens { .Greater }
+            else if a.path < b.path { .Less }
+            else if a.path > b.path { .Greater }
+            else { .Equal }
+        }
+        let limit = if opts.top_n < sorted.len() { opts.top_n } else { sorted.len() }
+        for i in 0..limit {
+            top_files.push(sorted[i].clone())
+        }
+    }
+
+    let tree_nodes = Vec.new<TreeNode>()
+    if opts.show_tree {
+        for k in dir_map.keys() {
+            if dir_map.get_cloned(k) is .Some(t) {
+                tree_nodes.push(move t)
+            }
+        }
+        tree_nodes.sort_by { a, b =>
+            if a.tokens > b.tokens { .Less }
+            else if a.tokens < b.tokens { .Greater }
+            else if a.path < b.path { .Less }
+            else if a.path > b.path { .Greater }
+            else { .Equal }
+        }
+    }
+
+    let has_budget = opts.budget.is_some()
+    let budget_val = opts.budget ?? 0
+    let budget_passed = if has_budget { total_tokens <= budget_val } else { true }
+
+    Report {
+        mode: opts.mode.clone(),
+        context_window: opts.context_window,
+        has_budget: has_budget,
+        budget: budget_val,
+        budget_passed: budget_passed,
+        total_files: total_files,
+        total_code: total_code,
+        total_comment: total_comment,
+        total_blank: total_blank,
+        total_tokens: total_tokens,
+        langs: move langs,
+        top_files: move top_files,
+        tree_nodes: move tree_nodes,
+    }
+}

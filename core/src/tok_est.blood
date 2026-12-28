@@ -1,0 +1,173 @@
+/// UTF-8-aware, O(1)-memory LLM token estimator (`~est`).
+/// Weights ASCII identifiers, digits, punctuation/operators, whitespace runs,
+/// newlines, and multi-byte UTF-8 classes separately so code, prose, minified
+/// bundles, and non-Latin scripts all estimate far closer to o200k_base/cl100k_base
+/// than naive `bytes / 4`.
+namespace btok_core.tok_est
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn is_ascii_upper(b: u8) -> bool {
+    b >= 65 && b <= 90
+}
+
+fn is_ascii_lower(b: u8) -> bool {
+    b >= 97 && b <= 122
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn is_ident_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+fn is_horiz_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13
+}
+
+/// Estimate token count for an identifier run in hundredths of a token.
+/// Splits loosely on camelCase/snake_case boundaries and ~5.5-char chunks.
+fn score_ident(len: u64, splits: u64) -> u64 {
+    if len == 0 {
+        return 0
+    }
+    if len <= 4 && splits == 0 {
+        return 100
+    }
+    let base: u64 = 100
+    let extra_len: u64 = 0
+    if len > 4 {
+        extra_len = ((len - 4) * 100) / 5
+    }
+    let extra_splits = splits * 45
+    base + extra_len + extra_splits
+}
+
+/// Estimate tokens in `bytes` using a single streaming pass (zero heap allocations).
+/// Never panics on invalid UTF-8 or huge single-line minified files.
+pub fn estimate(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    if n == 0 {
+        return 0
+    }
+
+    // Track score in hundredths of a token for smooth rounding.
+    let score: u64 = 0
+    let i: u64 = 0
+
+    while i < n {
+        let b = bytes[i]
+
+        // Newline (CR+LF or LF) — often merges with preceding punct/ws in BPE.
+        if b == 10 {
+            score += 45
+            i += 1
+            continue
+        }
+
+        // Horizontal whitespace run (indentation commonly packs 4–8 spaces per token).
+        if is_horiz_ws(b) {
+            let ws_len: u64 = 0
+            while i < n && is_horiz_ws(bytes[i]) {
+                ws_len += 1
+                i += 1
+            }
+            if ws_len == 1 {
+                // Single space usually attaches to the following word in o200k/cl100k.
+                score += 10
+            } else {
+                // Indent runs average ~1 token per 4 spaces.
+                score += ((ws_len + 3) / 4) * 90
+            }
+            continue
+        }
+
+        // ASCII identifier run (tracks camelCase / underscore transitions).
+        if is_ascii_alpha(b) {
+            let start = i
+            let splits: u64 = 0
+            let prev = b
+            i += 1
+            while i < n && is_ident_char(bytes[i]) {
+                let cur = bytes[i]
+                if (is_ascii_lower(prev) && is_ascii_upper(cur)) || (prev == 95 && cur != 95) {
+                    splits += 1
+                }
+                prev = cur
+                i += 1
+            }
+            score += score_ident(i - start, splits)
+            continue
+        }
+
+        // Digit run (o200k_base packs up to 3 digits per token).
+        if is_ascii_digit(b) {
+            let start = i
+            while i < n && is_ascii_digit(bytes[i]) {
+                i += 1
+            }
+            let dlen = i - start
+            score += ((dlen + 2) / 3) * 100
+            continue
+        }
+
+        // Multi-byte UTF-8 sequence (non-ASCII scripts, CJK, Indic, Emoji).
+        if b >= 128 {
+            if b >= 240 {
+                // 4-byte UTF-8 (emoji, historic scripts): ~2 tokens average.
+                score += 210
+                i += if i + 4 <= n { 4 } else { n - i }
+            } else if b >= 224 {
+                // 3-byte UTF-8 (CJK, Devanagari/Bengali/etc.): ~1.2 tokens average.
+                score += 120
+                i += if i + 3 <= n { 3 } else { n - i }
+            } else if b >= 192 {
+                // 2-byte UTF-8 (accented Latin, Cyrillic, Greek, Arabic): ~0.9 tokens.
+                score += 90
+                i += if i + 2 <= n { 2 } else { n - i }
+            } else {
+                // Orphan continuation byte (malformed UTF-8): count safely.
+                score += 100
+                i += 1
+            }
+            continue
+        }
+
+        // ASCII punctuation / operators. Pair common 2-char operators as ~1 token.
+        if i + 1 < n {
+            let b2 = bytes[i + 1]
+            let is_pair =
+                (b == 61 && b2 == 61) || // ==
+                (b == 33 && b2 == 61) || // !=
+                (b == 60 && b2 == 61) || // <=
+                (b == 62 && b2 == 61) || // >=
+                (b == 45 && b2 == 62) || // ->
+                (b == 61 && b2 == 62) || // =>
+                (b == 58 && b2 == 58) || // ::
+                (b == 47 && b2 == 47) || // //
+                (b == 38 && b2 == 38) || // &&
+                (b == 124 && b2 == 124) || // ||
+                (b == 40 && b2 == 41) || // ()
+                (b == 123 && b2 == 125) || // {}
+                (b == 91 && b2 == 93) || // []
+                (b == 44 && b2 == 32) || // ", "
+                (b == 58 && b2 == 32) || // ": "
+                (b == 59 && b2 == 10)    // ";\n"
+            if is_pair {
+                score += 100
+                i += 2
+                continue
+            }
+        }
+
+        score += 85
+        i += 1
+    }
+
+    let rounded = (score + 50) / 100
+    if rounded == 0 { 1 } else { rounded }
+}

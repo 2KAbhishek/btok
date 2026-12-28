@@ -1,0 +1,60 @@
+/// Convenience helpers tying together language detection, lexing, tokenizing, and formatting.
+namespace btok_core
+
+@derive(Copy)
+pub enum Format {
+    Table,
+    Json,
+    Md,
+    Toon,
+}
+
+/// Analyze a single file's bytes into a FileRecord using the fast estimator (`~est`).
+pub fn analyze_est(path: str, bytes: [u8]) -> Option<btok_core.tree.FileRecord> {
+    if btok_core.lexer.is_binary(bytes) {
+        return .None
+    }
+    let spec = btok_core.lang.detect_or_text(path)
+    let counts = btok_core.lexer.count_lines(bytes, spec)
+    let tokens = btok_core.tok_est.estimate(bytes)
+    .Some(btok_core.tree.FileRecord {
+        path: path.clone(),
+        lang: spec.name,
+        code: counts.code,
+        comment: counts.comment,
+        blank: counts.blank,
+        total: counts.total,
+        tokens: tokens,
+        is_lockfile: btok_core.lang.is_lockfile(path),
+    })
+}
+
+/// Analyze a single file's bytes into a FileRecord using an exact BPE vocab.
+pub fn analyze_bpe(path: str, bytes: [u8], vocab: btok_core.tok_bpe.Vocab) -> Option<btok_core.tree.FileRecord> {
+    if btok_core.lexer.is_binary(bytes) {
+        return .None
+    }
+    let spec = btok_core.lang.detect_or_text(path)
+    let counts = btok_core.lexer.count_lines(bytes, spec)
+    let tokens = btok_core.tok_bpe.count_tokens(vocab, bytes)
+    .Some(btok_core.tree.FileRecord {
+        path: path.clone(),
+        lang: spec.name,
+        code: counts.code,
+        comment: counts.comment,
+        blank: counts.blank,
+        total: counts.total,
+        tokens: tokens,
+        is_lockfile: btok_core.lang.is_lockfile(path),
+    })
+}
+
+/// Render a built Report in the chosen output format.
+pub fn format_report(report: btok_core.tree.Report, fmt: Format) -> str {
+    match fmt {
+        .Table => btok_core.format.table.render(report),
+        .Json => btok_core.format.json.render(report),
+        .Md => btok_core.format.md.render(report),
+        .Toon => btok_core.format.toon.render(report),
+    }
+}

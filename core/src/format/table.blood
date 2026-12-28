@@ -1,0 +1,139 @@
+/// Aligned terminal table formatter (custom — pkg/ansi only strips escapes).
+namespace btok_core.format.table
+
+fn pad_right(mut out: std.bytes.Bytes, s: str, width: u64) {
+    out.push_str(s)
+    if s.len() < width {
+        for _ in 0..(width - s.len()) {
+            out.push_byte(32)
+        }
+    }
+}
+
+fn pad_left(mut out: std.bytes.Bytes, s: str, width: u64) {
+    if s.len() < width {
+        for _ in 0..(width - s.len()) {
+            out.push_byte(32)
+        }
+    }
+    out.push_str(s)
+}
+
+fn repeat_char(mut out: std.bytes.Bytes, ch: str, count: u64) {
+    for _ in 0..count {
+        out.push_str(ch)
+    }
+}
+
+/// Render a full aligned terminal table for `report`.
+pub fn render(report: btok_core.tree.Report) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let tok_hdr = "Tokens (${report.mode})"
+    let w_lang: u64 = 12
+    for l in report.langs {
+        if l.name.len() > w_lang {
+            w_lang = l.name.len()
+        }
+    }
+    let w_tok = if tok_hdr.len() > 12 { tok_hdr.len() } else { 12 }
+    let w_num: u64 = 9
+    let w_files: u64 = 7
+    let w_ctx: u64 = 8
+    let sep_len = 1 + w_lang + w_files + w_num * 3 + w_tok + w_ctx + 12
+
+    out.push_str(" ")
+    pad_right(mut out, "Language", w_lang)
+    out.push_str("  ")
+    pad_left(mut out, "Files", w_files)
+    out.push_str("  ")
+    pad_left(mut out, "Code", w_num)
+    out.push_str("  ")
+    pad_left(mut out, "Comment", w_num)
+    out.push_str("  ")
+    pad_left(mut out, "Blank", w_num)
+    out.push_str("  ")
+    pad_left(mut out, tok_hdr, w_tok)
+    out.push_str("  ")
+    pad_left(mut out, "%Ctx", w_ctx)
+    out.push_str("\n ")
+    repeat_char(mut out, "─", sep_len)
+    out.push_str("\n")
+
+    for l in report.langs {
+        let pct = btok_core.tree.format_pct(l.tokens, report.context_window)
+        out.push_str(" ")
+        pad_right(mut out, l.name, w_lang)
+        out.push_str("  ")
+        pad_left(mut out, "${l.files}", w_files)
+        out.push_str("  ")
+        pad_left(mut out, btok_core.tree.format_compact(l.code), w_num)
+        out.push_str("  ")
+        pad_left(mut out, btok_core.tree.format_compact(l.comment), w_num)
+        out.push_str("  ")
+        pad_left(mut out, btok_core.tree.format_compact(l.blank), w_num)
+        out.push_str("  ")
+        pad_left(mut out, btok_core.tree.format_compact(l.tokens), w_tok)
+        out.push_str("  ")
+        pad_left(mut out, pct, w_ctx)
+        out.push_str("\n")
+    }
+
+    out.push_str(" ")
+    repeat_char(mut out, "─", sep_len)
+    out.push_str("\n ")
+    pad_right(mut out, "Total", w_lang)
+    out.push_str("  ")
+    pad_left(mut out, "${report.total_files}", w_files)
+    out.push_str("  ")
+    pad_left(mut out, btok_core.tree.format_compact(report.total_code), w_num)
+    out.push_str("  ")
+    pad_left(mut out, btok_core.tree.format_compact(report.total_comment), w_num)
+    out.push_str("  ")
+    pad_left(mut out, btok_core.tree.format_compact(report.total_blank), w_num)
+    out.push_str("  ")
+    pad_left(mut out, btok_core.tree.format_compact(report.total_tokens), w_tok)
+    out.push_str("  ")
+    pad_left(mut out, btok_core.tree.format_pct(report.total_tokens, report.context_window), w_ctx)
+    out.push_str("\n")
+
+    if report.tree_nodes.len() > 0 {
+        out.push_str("\n Directory rollup:\n")
+        for node in report.tree_nodes {
+            let pct = btok_core.tree.format_pct(node.tokens, report.total_tokens)
+            out.push_str("   ")
+            pad_right(mut out, node.path, 38)
+            out.push_str("  ")
+            pad_left(mut out, btok_core.tree.format_compact(node.tokens), 8)
+            out.push_str(" tok  (${pct})\n")
+        }
+    }
+
+    if report.top_files.len() > 0 {
+        out.push_str("\n Top token-heavy files:\n")
+        for i in 0..report.top_files.len() {
+            let f = report.top_files[i]
+            let idx = i + 1
+            let pct = btok_core.tree.format_pct(f.tokens, report.total_tokens)
+            let tag = if f.is_lockfile { " [lockfile]" } else { "" }
+            out.push_str("   $idx. ")
+            pad_right(mut out, f.path, 38)
+            out.push_str("  ")
+            pad_left(mut out, btok_core.tree.format_compact(f.tokens), 8)
+            out.push_str(" tok  (${pct})$tag\n")
+        }
+    }
+
+    if report.has_budget {
+        let used = btok_core.tree.format_compact(report.total_tokens)
+        let cap = btok_core.tree.format_compact(report.budget)
+        if report.budget_passed {
+            let rem = btok_core.tree.format_compact(report.budget - report.total_tokens)
+            out.push_str("\n Budget check: $used / $cap PASS ($rem remaining)\n")
+        } else {
+            let over = btok_core.tree.format_compact(report.total_tokens - report.budget)
+            out.push_str("\n Budget check: $used / $cap FAIL ($over over budget)\n")
+        }
+    }
+
+    out.to_str() ?? ""
+}

@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>btok — Context-aware LOC & LLM token counter (Blood + Wasm)</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <main class="container">
+    <header class="hero">
+      <div>
+        <h1>btok <span class="badge" id="wasm-badge">loading wasm…</span></h1>
+        <p class="subtitle">Context-aware <code>tokei</code> compiled from pure Blood to freestanding WebAssembly. Zero backend — everything runs in your browser.</p>
+      </div>
+      <a class="repo-link" href="https://github.com/2KAbhishek/btok" target="_blank" rel="noreferrer">GitHub →</a>
+    </header>
+
+    <section class="card controls">
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-tab="paste" role="tab">Paste code</button>
+        <button class="tab" data-tab="files" role="tab">Local files / folder</button>
+        <button class="tab" data-tab="github" role="tab">GitHub repo URL</button>
+      </div>
+
+      <div class="panel active" id="panel-paste">
+        <div class="row">
+          <input id="paste-name" type="text" value="snippet.blood" placeholder="filename (e.g. main.ts)" />
+          <button id="btn-paste-scan" class="primary">Analyze</button>
+        </div>
+        <textarea id="paste-input" rows="8" placeholder="Paste code, markdown, JSON, or logs here…">// Paste any code to inspect LOC + ~est LLM tokens
+pub fn greet(name: str) -> str {
+    "hello, $name"
+}</textarea>
+      </div>
+
+      <div class="panel" id="panel-files">
+        <div id="dropzone" class="dropzone">
+          <p>Drag &amp; drop files or a project folder here</p>
+          <div class="row center">
+            <label class="btn">Choose files<input id="file-picker" type="file" multiple hidden /></label>
+            <label class="btn">Choose folder<input id="dir-picker" type="file" webkitdirectory multiple hidden /></label>
+          </div>
+          <small>Applies lightweight <code>.gitignore</code> filtering client-side and skips binary files.</small>
+        </div>
+      </div>
+
+      <div class="panel" id="panel-github">
+        <div class="row">
+          <input id="gh-url" type="text" placeholder="https://github.com/owner/repo" />
+          <button id="btn-gh-scan" class="primary">Scan repo</button>
+        </div>
+        <div class="row">
+          <input id="gh-pat" type="password" placeholder="Optional GitHub token (kept in memory only, raises 60/hr limit)" />
+          <input id="gh-cap" type="number" min="1" max="500" value="150" title="Max files to fetch" />
+        </div>
+        <div id="gh-progress" class="progress hidden">
+          <div class="bar" id="gh-bar"></div>
+          <span id="gh-status">Ready</span>
+        </div>
+      </div>
+
+      <div class="opts-row">
+        <label>Context window <input id="opt-ctx" type="text" value="200k" /></label>
+        <label>Budget <input id="opt-budget" type="text" placeholder="optional (e.g. 128k)" /></label>
+        <label>Top N <input id="opt-top" type="number" min="0" max="50" value="10" /></label>
+        <label>Format
+          <select id="opt-format">
+            <option value="table">Table</option>
+            <option value="json">JSON</option>
+            <option value="md">Markdown</option>
+            <option value="toon">TOON</option>
+          </select>
+        </label>
+        <button id="btn-copy">Copy output</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="summary-bar" id="summary-bar">
+        <span>Waiting for input…</span>
+      </div>
+      <pre id="output" class="output"></pre>
+    </section>
+  </main>
+  <script type="module" src="./host.js"></script>
+</body>
+</html>

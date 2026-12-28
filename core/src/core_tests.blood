@@ -1,0 +1,154 @@
+/// Unit and shrinking property tests for `btok_core`.
+namespace btok_core.tests
+
+fn test_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+}
+
+test "lang detection and lockfiles" {
+    assert btok_core.lang.detect_or_text("src/main.blood").name == "Blood"
+    assert btok_core.lang.detect_or_text("app/index.tsx").name == "TSX"
+    assert btok_core.lang.detect_or_text("Makefile").name == "Makefile"
+    assert btok_core.lang.detect_or_text("Dockerfile.prod").name == "Dockerfile"
+    assert btok_core.lang.detect_or_text("notes.unknown").name == "Text"
+
+    assert btok_core.lang.is_lockfile("package-lock.json")
+    assert btok_core.lang.is_lockfile("sub/dir/Cargo.lock")
+    assert btok_core.lang.is_lockfile("pnpm-lock.yaml")
+    assert !btok_core.lang.is_lockfile("src/main.blood")
+}
+
+test "lexer counts code, comments, blanks, strings, and nested blocks" {
+    let rs_spec = btok_core.lang.detect_or_text("lib.rs")
+    let sample = b"// top comment\n/* outer\n   /* inner */\n   still comment */\nlet s = \"/* not comment */\"\n\nlet x = 1 // trailing\n"
+    let c = btok_core.lexer.count_lines(sample, rs_spec)
+    assert c.code == 2
+    assert c.comment == 4
+    assert c.blank == 1
+    assert c.total == 7
+
+    let py_spec = btok_core.lang.detect_or_text("a.py")
+    let py = b"# hi\n\"\"\"\ndoc line\n\"\"\"\nx = 1\n"
+    let pc = btok_core.lexer.count_lines(py, py_spec)
+    assert pc.code == 1
+    assert pc.comment == 4
+    assert pc.blank == 0
+    assert pc.total == 5
+}
+
+test "lexer detects binary slices" {
+    assert btok_core.lexer.is_binary([1, 2, 0, 3])
+    assert !btok_core.lexer.is_binary(b"hello world\n")
+}
+
+test "lexer invariant holds for arbitrary bytes and malformed utf8" (seed: u64, mut t: std.Tape) {
+    let len = t.pick(80)
+    let buf = Vec.with_capacity<u8>(len)
+    for _ in 0..len {
+        let choice = t.pick(12)
+        if choice == 0 { buf.push(10) }       // '\n'
+        else if choice == 1 { buf.push(32) }  // ' '
+        else if choice == 2 { buf.push(47) }  // '/'
+        else if choice == 3 { buf.push(42) }  // '*'
+        else if choice == 4 { buf.push(34) }  // '"'
+        else if choice == 5 { buf.push(92) }  // '\\'
+        else if choice == 6 { buf.push(35) }  // '#'
+        else if choice == 7 { buf.push(255) } // invalid UTF-8 byte
+        else if choice == 8 { buf.push(128) } // orphan continuation byte
+        else { buf.push(97) }                 // 'a'
+    }
+    let rs = btok_core.lang.detect_or_text("x.rs")
+    let c = btok_core.lexer.count_lines(buf.view_of(), rs)
+    assert c.code + c.comment + c.blank == c.total
+    let est = btok_core.tok_est.estimate(buf.view_of())
+    if len == 0 {
+        assert est == 0
+    } else {
+        assert est >= 1
+    }
+}
+
+test "parse_token_count handles suffixes and underscores" {
+    assert (btok_core.tree.parse_token_count("200k") ?? 0) == 200000
+    assert (btok_core.tree.parse_token_count("128K") ?? 0) == 128000
+    assert (btok_core.tree.parse_token_count("1.5m") ?? 0) == 1500000
+    assert (btok_core.tree.parse_token_count("100_000") ?? 0) == 100000
+    assert btok_core.tree.parse_token_count("").is_none()
+    assert btok_core.tree.parse_token_count("abc").is_none()
+}
+
+test "estimator handles UTF-8 scripts and empty input" {
+    assert btok_core.tok_est.estimate(b"") == 0
+    let code_est = btok_core.tok_est.estimate(b"pub fn add(a: i64, b: i64) -> i64 { a + b }\n")
+    assert code_est >= 10 && code_est <= 30
+    // Bengali UTF-8 text (3-byte sequences) should produce meaningful non-zero count.
+    let bn = b"\xe0\xa6\xac\xe0\xa6\xbe\xe0\xa6\x82\xe0\xa6\xb2\xe0\xa6\xbe"
+    assert btok_core.tok_est.estimate(bn) >= 4
+    // Emoji (4-byte UTF-8).
+    let emoji = b"\xf0\x9f\x9a\x80"
+    assert btok_core.tok_est.estimate(emoji) >= 2
+}
+
+test "exact BPE base64 and merge counts" {
+    // "a" -> "YQ==", "b" -> "Yg==", "ab" -> "YWI=", "abc" -> "YWJj"
+    let raw_vocab = b"YQ== 0\nYg== 1\nYw== 2\nYWI= 3\nYWJj 4\n"
+    let v = btok_core.tok_bpe.parse_vocab(raw_vocab, test_key())?
+    assert v.size == 5
+    assert btok_core.tok_bpe.count_tokens(v, b"ab") == 1
+    assert btok_core.tok_bpe.count_tokens(v, b"abc") == 1
+    assert btok_core.tok_bpe.count_tokens(v, b"cba") == 3
+}
+
+test "toon quoting follows toon-format/spec vectors" {
+    let delim: u8 = 44
+    assert btok_core.format.toon.needs_quoting("", delim)
+    assert btok_core.format.toon.needs_quoting("true", delim)
+    assert btok_core.format.toon.needs_quoting("false", delim)
+    assert btok_core.format.toon.needs_quoting("null", delim)
+    assert btok_core.format.toon.needs_quoting("123", delim)
+    assert btok_core.format.toon.needs_quoting("-3.14", delim)
+    assert btok_core.format.toon.needs_quoting(" leading", delim)
+    assert btok_core.format.toon.needs_quoting("a,b", delim)
+    assert btok_core.format.toon.needs_quoting("a:b", delim)
+    assert !btok_core.format.toon.needs_quoting("TypeScript", delim)
+    assert !btok_core.format.toon.needs_quoting("src/main.blood", delim)
+    assert !btok_core.format.toon.needs_quoting("~est", delim)
+}
+
+test "report formats render table, json, md, and toon" {
+    let .Some(r1) = btok_core.analyze_est("src/main.blood", b"pub fn main() -> u8 { 0 }\n") else {
+        assert false
+        return
+    }
+    let .Some(r2) = btok_core.analyze_est("package-lock.json", b"{\"name\":\"x\"}\n") else {
+        assert false
+        return
+    }
+    let opts = btok_core.tree.ReportOptions {
+        mode: "~est",
+        context_window: 200000,
+        budget: .Some(10),
+        top_n: 2,
+        show_tree: true,
+    }
+    let rep = btok_core.tree.build_report([move r1, move r2], opts, test_key())
+    assert rep.total_files == 2
+    assert !rep.budget_passed
+
+    let tbl = btok_core.format_report(rep, .Table)
+    assert tbl.contains("Blood")
+    assert tbl.contains("[lockfile]")
+    assert tbl.contains("FAIL")
+
+    let js = btok_core.format_report(rep, .Json)
+    let _decoded: btok_core.tree.Report = std.json.decode(js)?
+
+    let md = btok_core.format_report(rep, .Md)
+    assert md.contains("| Language |")
+    assert md.contains("lockfile")
+
+    let tn = btok_core.format_report(rep, .Toon)
+    assert tn.contains("mode: ~est")
+    assert tn.contains("langs[2]{name,files,code,comment,blank,tokens}:")
+    assert tn.contains("budget_passed: false")
+}

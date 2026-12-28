@@ -1,0 +1,144 @@
+/// Spec-compliant TOON (Token-Oriented Object Notation, toon-format/spec) encoder
+/// for `btok` reports: 2-space indent, comma-delimited tabular arrays, exact quoting rules.
+namespace btok_core.format.toon
+
+fn looks_like_number(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    if s.byte(0) == 45 {
+        if s.len() == 1 {
+            return false
+        }
+        i = 1
+    }
+    let seen_digit = false
+    let seen_dot = false
+    let seen_exp = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 48 && b <= 57 {
+            seen_digit = true
+        } else if b == 46 && !seen_dot && !seen_exp {
+            seen_dot = true
+        } else if (b == 101 || b == 69) && seen_digit && !seen_exp {
+            seen_exp = true
+            if i + 1 < s.len() && (s.byte(i + 1) == 43 || s.byte(i + 1) == 45) {
+                i += 1
+            }
+            seen_digit = false
+        } else {
+            return false
+        }
+        i += 1
+    }
+    seen_digit
+}
+
+/// Return true if a TOON string value must be double-quoted per toon-format/spec.
+pub fn needs_quoting(s: str, delim: u8) -> bool {
+    if s.len() == 0 {
+        return true
+    }
+    // Leading or trailing whitespace.
+    let first = s.byte(0)
+    let last = s.byte(s.len() - 1)
+    if first == 32 || first == 9 || last == 32 || last == 9 {
+        return true
+    }
+    // Reserved literals.
+    if s == "true" || s == "false" || s == "null" {
+        return true
+    }
+    // Leading hyphen (list marker).
+    if first == 45 {
+        return true
+    }
+    // Numeric-looking string must be quoted so parsers preserve string type.
+    if looks_like_number(s) {
+        return true
+    }
+    // Structural / delimiter / control characters.
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == delim || b == 58 || b == 34 || b == 92 || b == 91 || b == 93 || b == 123 || b == 125 || b == 10 || b == 13 || b == 9 {
+            return true
+        }
+    }
+    false
+}
+
+/// Write a TOON-encoded string value (quoting and escaping only when required).
+pub fn push_string(mut out: std.bytes.Bytes, s: str, delim: u8) {
+    if !needs_quoting(s, delim) {
+        out.push_str(s)
+        return
+    }
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        match b {
+            34 => out.push_str("\\\""),
+            92 => out.push_str("\\\\"),
+            10 => out.push_str("\\n"),
+            13 => out.push_str("\\r"),
+            9 => out.push_str("\\t"),
+            _ => out.push_byte(b),
+        }
+    }
+    out.push_byte(34)
+}
+
+/// Render `report` as spec-compliant TOON.
+pub fn render(report: btok_core.tree.Report) -> str {
+    let delim: u8 = 44 // ','
+    let out = std.bytes.Bytes.with_capacity(1024)
+
+    out.push_str("mode: ")
+    push_string(mut out, report.mode, delim)
+    out.push_str("\ncontext_window: ${report.context_window}\n")
+
+    if report.has_budget {
+        out.push_str("budget: ${report.budget}\n")
+        let passed = if report.budget_passed { "true" } else { "false" }
+        out.push_str("budget_passed: $passed\n")
+    }
+
+    out.push_str("totals:\n")
+    out.push_str("  files: ${report.total_files}\n")
+    out.push_str("  code: ${report.total_code}\n")
+    out.push_str("  comment: ${report.total_comment}\n")
+    out.push_str("  blank: ${report.total_blank}\n")
+    out.push_str("  tokens: ${report.total_tokens}\n")
+
+    out.push_str("langs[${report.langs.len()}]{name,files,code,comment,blank,tokens}:\n")
+    for l in report.langs {
+        out.push_str("  ")
+        push_string(mut out, l.name, delim)
+        out.push_str(",${l.files},${l.code},${l.comment},${l.blank},${l.tokens}\n")
+    }
+
+    if report.top_files.len() > 0 {
+        out.push_str("top_files[${report.top_files.len()}]{path,lang,tokens,is_lockfile}:\n")
+        for f in report.top_files {
+            out.push_str("  ")
+            push_string(mut out, f.path, delim)
+            out.push_byte(44)
+            push_string(mut out, f.lang, delim)
+            let lk = if f.is_lockfile { "true" } else { "false" }
+            out.push_str(",${f.tokens},$lk\n")
+        }
+    }
+
+    if report.tree_nodes.len() > 0 {
+        out.push_str("tree[${report.tree_nodes.len()}]{path,files,code,comment,blank,tokens}:\n")
+        for t in report.tree_nodes {
+            out.push_str("  ")
+            push_string(mut out, t.path, delim)
+            out.push_str(",${t.files},${t.code},${t.comment},${t.blank},${t.tokens}\n")
+        }
+    }
+
+    out.to_str() ?? ""
+}

@@ -1,0 +1,51 @@
+/// GitHub-flavored Markdown table formatter for PR comments and READMEs.
+namespace btok_core.format.md
+
+fn escape_pipe(s: str) -> str {
+    s.replace("|", "\\|")
+}
+
+/// Render `report` as Markdown tables.
+pub fn render(report: btok_core.tree.Report) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("| Language | Files | Code | Comment | Blank | Tokens (${report.mode}) | %Ctx |\n")
+    out.push_str("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+
+    for l in report.langs {
+        let pct = btok_core.tree.format_pct(l.tokens, report.context_window)
+        out.push_str("| ${escape_pipe(l.name)} | ${l.files} | ${l.code} | ${l.comment} | ${l.blank} | ${l.tokens} | $pct |\n")
+    }
+
+    let total_pct = btok_core.tree.format_pct(report.total_tokens, report.context_window)
+    out.push_str("| **Total** | **${report.total_files}** | **${report.total_code}** | **${report.total_comment}** | **${report.total_blank}** | **${report.total_tokens}** | **$total_pct** |\n")
+
+    if report.tree_nodes.len() > 0 {
+        out.push_str("\n### Directory rollup\n\n")
+        out.push_str("| Directory | Files | Tokens | Share |\n")
+        out.push_str("| :--- | ---: | ---: | ---: |\n")
+        for node in report.tree_nodes {
+            let pct = btok_core.tree.format_pct(node.tokens, report.total_tokens)
+            out.push_str("| `${escape_pipe(node.path)}` | ${node.files} | ${node.tokens} | $pct |\n")
+        }
+    }
+
+    if report.top_files.len() > 0 {
+        out.push_str("\n### Top token-heavy files\n\n")
+        out.push_str("| # | File | Tokens | Share | Tag |\n")
+        out.push_str("| ---: | :--- | ---: | ---: | :--- |\n")
+        for i in 0..report.top_files.len() {
+            let f = report.top_files[i]
+            let idx = i + 1
+            let pct = btok_core.tree.format_pct(f.tokens, report.total_tokens)
+            let tag = if f.is_lockfile { "lockfile" } else { "" }
+            out.push_str("| $idx | `${escape_pipe(f.path)}` | ${f.tokens} | $pct | $tag |\n")
+        }
+    }
+
+    if report.has_budget {
+        let status = if report.budget_passed { "PASS" } else { "FAIL" }
+        out.push_str("\n**Budget check:** ${report.total_tokens} / ${report.budget} **$status**\n")
+    }
+
+    out.to_str() ?? ""
+}

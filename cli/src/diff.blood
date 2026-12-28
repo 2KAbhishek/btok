@@ -1,0 +1,214 @@
+/// Git diff token-delta analysis shelling out to `git diff` via `std.sys.Process.run_status`.
+/// Reports both added/removed line token deltas and impacted total file tokens.
+namespace btok.diff
+
+@derive(std.Json)
+pub struct FileDelta {
+    path: str,
+    added_lines: u64,
+    removed_lines: u64,
+    added_tokens: u64,
+    removed_tokens: u64,
+    file_tokens: u64,
+}
+
+@derive(std.Json)
+pub struct DiffReport {
+    reference: str,
+    mode: str,
+    files_changed: u64,
+    added_lines: u64,
+    removed_lines: u64,
+    added_tokens: u64,
+    removed_tokens: u64,
+    net_tokens: i64,
+    total_impacted_file_tokens: u64,
+    files: Vec<FileDelta>,
+}
+
+/// Run `git diff` (staged/unstaged or against `git_ref`) and return its unified diff text.
+pub fn run_git_diff(git_ref: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "diff")
+    std.sys.arg(mut cmd, "--unified=0")
+    std.sys.arg(mut cmd, "--no-color")
+    if git_ref.len() > 0 {
+        std.sys.arg(mut cmd, git_ref)
+    }
+    let out = std.sys.Process.run_status(cmd)?
+    out.stdout
+}
+
+/// Parse unified diff text into a `DiffReport`, reading impacted file totals from disk.
+pub fn analyze_diff_text(
+    diff_text: str,
+    reference: str,
+    mode: str,
+) -> DiffReport needs { std.sys.Fs } {
+    let files = Vec.new<FileDelta>()
+    let cur_path = ""
+    let cur_add_lines: u64 = 0
+    let cur_rem_lines: u64 = 0
+    let cur_add_buf = std.bytes.Bytes.with_capacity(256)
+    let cur_rem_buf = std.bytes.Bytes.with_capacity(256)
+    let has_file = false
+
+    let total_add_lines: u64 = 0
+    let total_rem_lines: u64 = 0
+    let total_add_tok: u64 = 0
+    let total_rem_tok: u64 = 0
+    let total_file_tok: u64 = 0
+
+    for line in diff_text.lines() {
+        if line.starts_with("+++ b/") {
+            if has_file {
+                let at = btok_core.tok_est.estimate(cur_add_buf.view_of())
+                let rt = btok_core.tok_est.estimate(cur_rem_buf.view_of())
+                let fbytes = std.sys.Fs.read(cur_path) ?? []
+                let ft = if btok_core.lexer.is_binary(fbytes.view_of()) { 0 } else { btok_core.tok_est.estimate(fbytes.view_of()) }
+                total_add_lines += cur_add_lines
+                total_rem_lines += cur_rem_lines
+                total_add_tok += at
+                total_rem_tok += rt
+                total_file_tok += ft
+                files.push(FileDelta {
+                    path: cur_path.clone(),
+                    added_lines: cur_add_lines,
+                    removed_lines: cur_rem_lines,
+                    added_tokens: at,
+                    removed_tokens: rt,
+                    file_tokens: ft,
+                })
+            }
+            let p_out = std.bytes.Bytes.with_capacity(line.len())
+            for i in 6..line.len() {
+                p_out.push_byte(line.byte(i))
+            }
+            cur_path = p_out.to_str() ?? ""
+            cur_add_lines = 0
+            cur_rem_lines = 0
+            cur_add_buf.clear()
+            cur_rem_buf.clear()
+            has_file = cur_path.len() > 0
+        } else if line.starts_with("+++ /dev/null") {
+            if has_file {
+                let at = btok_core.tok_est.estimate(cur_add_buf.view_of())
+                let rt = btok_core.tok_est.estimate(cur_rem_buf.view_of())
+                total_add_lines += cur_add_lines
+                total_rem_lines += cur_rem_lines
+                total_add_tok += at
+                total_rem_tok += rt
+                files.push(FileDelta {
+                    path: cur_path.clone(),
+                    added_lines: cur_add_lines,
+                    removed_lines: cur_rem_lines,
+                    added_tokens: at,
+                    removed_tokens: rt,
+                    file_tokens: 0,
+                })
+                cur_add_lines = 0
+                cur_rem_lines = 0
+                cur_add_buf.clear()
+                cur_rem_buf.clear()
+                has_file = false
+            }
+        } else if has_file && line.starts_with("+") && !line.starts_with("+++") {
+            cur_add_lines += 1
+            for i in 1..line.len() {
+                cur_add_buf.push_byte(line.byte(i))
+            }
+            cur_add_buf.push_byte(10)
+        } else if has_file && line.starts_with("-") && !line.starts_with("---") {
+            cur_rem_lines += 1
+            for i in 1..line.len() {
+                cur_rem_buf.push_byte(line.byte(i))
+            }
+            cur_rem_buf.push_byte(10)
+        }
+    }
+
+    if has_file {
+        let at = btok_core.tok_est.estimate(cur_add_buf.view_of())
+        let rt = btok_core.tok_est.estimate(cur_rem_buf.view_of())
+        let fbytes = std.sys.Fs.read(cur_path) ?? []
+        let ft = if btok_core.lexer.is_binary(fbytes.view_of()) { 0 } else { btok_core.tok_est.estimate(fbytes.view_of()) }
+        total_add_lines += cur_add_lines
+        total_rem_lines += cur_rem_lines
+        total_add_tok += at
+        total_rem_tok += rt
+        total_file_tok += ft
+        files.push(FileDelta {
+            path: cur_path,
+            added_lines: cur_add_lines,
+            removed_lines: cur_rem_lines,
+            added_tokens: at,
+            removed_tokens: rt,
+            file_tokens: ft,
+        })
+    }
+
+    let net = total_add_tok.to_i64() - total_rem_tok.to_i64()
+    DiffReport {
+        reference: reference.clone(),
+        mode: mode.clone(),
+        files_changed: files.len(),
+        added_lines: total_add_lines,
+        removed_lines: total_rem_lines,
+        added_tokens: total_add_tok,
+        removed_tokens: total_rem_tok,
+        net_tokens: net,
+        total_impacted_file_tokens: total_file_tok,
+        files: move files,
+    }
+}
+
+/// Render a DiffReport in the chosen output format.
+pub fn render(rep: DiffReport, fmt: btok_core.Format) -> str {
+    match fmt {
+        .Json => {
+            let s = std.json.encode(rep)
+            "$s\n"
+        },
+        .Md => {
+            let out = std.bytes.Bytes.with_capacity(512)
+            let sign = if rep.net_tokens >= 0 { "+" } else { "" }
+            out.push_str("| File | +/- Lines | +/- Tokens | File Tokens |\n")
+            out.push_str("| :--- | ---: | ---: | ---: |\n")
+            for f in rep.files {
+                out.push_str("| `${f.path}` | +${f.added_lines}/-${f.removed_lines} | +${f.added_tokens}/-${f.removed_tokens} | ${f.file_tokens} |\n")
+            }
+            out.push_str("| **Total (${rep.files_changed} files)** | **+${rep.added_lines}/-${rep.removed_lines}** | **+$sign${rep.net_tokens} net** | **${rep.total_impacted_file_tokens}** |\n")
+            out.to_str() ?? ""
+        },
+        .Toon => {
+            let delim: u8 = 44
+            let out = std.bytes.Bytes.with_capacity(512)
+            out.push_str("mode: ")
+            btok_core.format.toon.push_string(mut out, rep.mode, delim)
+            out.push_str("\nfiles_changed: ${rep.files_changed}\n")
+            out.push_str("added_tokens: ${rep.added_tokens}\n")
+            out.push_str("removed_tokens: ${rep.removed_tokens}\n")
+            out.push_str("net_tokens: ${rep.net_tokens}\n")
+            out.push_str("impacted_file_tokens: ${rep.total_impacted_file_tokens}\n")
+            out.push_str("files[${rep.files.len()}]{path,added_tokens,removed_tokens,file_tokens}:\n")
+            for f in rep.files {
+                out.push_str("  ")
+                btok_core.format.toon.push_string(mut out, f.path, delim)
+                out.push_str(",${f.added_tokens},${f.removed_tokens},${f.file_tokens}\n")
+            }
+            out.to_str() ?? ""
+        },
+        .Table => {
+            let out = std.bytes.Bytes.with_capacity(512)
+            let label = if rep.reference.len() > 0 { rep.reference } else { "working tree" }
+            let sign = if rep.net_tokens >= 0 { "+" } else { "" }
+            out.push_str(" Diff token delta ($label, ${rep.mode}):\n")
+            for f in rep.files {
+                out.push_str("   ${f.path}  +${f.added_tokens}/-${f.removed_tokens} tok  (file: ${btok_core.tree.format_compact(f.file_tokens)})\n")
+            }
+            out.push_str("\n Net delta: $sign${rep.net_tokens} tok (+${rep.added_tokens} / -${rep.removed_tokens}) across ${rep.files_changed} file(s)\n")
+            out.push_str(" Impacted full-file context: ${btok_core.tree.format_compact(rep.total_impacted_file_tokens)} tok\n")
+            out.to_str() ?? ""
+        },
+    }
+}

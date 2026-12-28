@@ -1,0 +1,31 @@
+/// Freestanding `wasm32-unknown-unknown` exports wrapping `btok_core`.
+/// Zero host imports; JS uses Blood's exported `blood_alloc` / `blood_free`.
+namespace btok_wasm
+
+/// Estimate LLM tokens (`~est`) for raw bytes.
+@export("btok_estimate")
+pub fn btok_estimate(data: [u8]) -> u64 {
+    btok_core.tok_est.estimate(data)
+}
+
+/// Analyze a single file (path bytes + content bytes) and write JSON `FileRecord`
+/// into `out`. Returns number of bytes written, or `0` for binary files / insufficient buffer.
+@export("btok_analyze_file")
+pub fn btok_analyze_file(path: [u8], data: [u8], mut out: [u8]) -> u32 {
+    if btok_core.lexer.is_binary(data) {
+        return 0
+    }
+    let path_str = std.text.from_utf8_slice(path) ?? "file.txt"
+    let .Some(rec) = btok_core.analyze_est(path_str, data) else {
+        return 0
+    }
+    let encoded = std.json.encode(rec)
+    let n = encoded.len()
+    if n > out.len() {
+        return 0
+    }
+    for i in 0..n {
+        out[i] = encoded.byte(i)
+    }
+    n.to_u32()
+}

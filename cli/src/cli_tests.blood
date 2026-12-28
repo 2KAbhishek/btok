@@ -1,0 +1,74 @@
+/// Unit and integration tests for `btok` CLI using `MemFs` and `Stdio.Capture`.
+namespace btok.tests
+
+fn test_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+}
+
+test "sha256_hex matches NIST abc vector" {
+    assert btok.vocab.sha256_hex(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "vocab loader enforces checksum unless overridden" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.write("/o200k_base.tiktoken", b"YQ== 0\nYg== 1\n")?
+        let failed = false
+        let _ = btok.vocab.load("o200k_base", "/o200k_base.tiktoken", false, test_key()) catch {
+            btok.vocab.LoadError.ChecksumMismatch { .. } => {
+                failed = true
+                btok_core.tok_bpe.parse_vocab(b"YQ== 0\n", test_key())?
+            },
+            _ => {
+                assert false
+                btok_core.tok_bpe.parse_vocab(b"YQ== 0\n", test_key())?
+            },
+        }
+        assert failed
+
+        let v = btok.vocab.load("o200k_base", "/o200k_base.tiktoken", true, test_key())?
+        assert v.size == 2
+    }
+}
+
+test "diff analyzer computes line deltas and impacted file tokens" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.Fs.write("src/app.blood", b"pub fn hi() -> u64 { 42 }\n")?
+        let sample = "diff --git a/src/app.blood b/src/app.blood\n--- a/src/app.blood\n+++ b/src/app.blood\n@@ -1 +1 @@\n-pub fn hi() -> u64 { 1 }\n+pub fn hi() -> u64 { 42 }\n"
+        let rep = btok.diff.analyze_diff_text(sample, "HEAD", "~est")
+        assert rep.files_changed == 1
+        assert rep.added_lines == 1
+        assert rep.removed_lines == 1
+        assert rep.total_impacted_file_tokens > 0
+        assert btok.diff.render(rep, .Md).contains("src/app.blood")
+        assert btok.diff.render(rep, .Toon).contains("files_changed: 1")
+    }
+}
+
+test "cli exit codes and budget gate via Stdio.Capture" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.write("/repo/src/main.blood", b"pub fn main() -> u8 {\n    0\n}\n")?
+
+        let code_pass = btok.run_with_args(["--budget", "10k", "--top", "1", "/repo"])
+        assert code_pass == 0
+        let out_pass = std.sys.Stdio.Capture.stdout_text()?
+        assert out_pass.contains("PASS")
+        assert out_pass.contains("Blood")
+    }
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.write("/repo/src/main.blood", b"pub fn main() -> u8 {\n    0\n}\n")?
+
+        let code_fail = btok.run_with_args(["--budget", "1", "--format", "toon", "/repo"])
+        assert code_fail == 1
+        let out_fail = std.sys.Stdio.Capture.stdout_text()?
+        assert out_fail.contains("budget_passed: false")
+    }
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Random.Fixed } {
+        let code_err = btok.run_with_args(["--format", "xml"])
+        assert code_err == 2
+    }
+}

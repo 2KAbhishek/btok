@@ -1,0 +1,217 @@
+/// `btok` CLI — context-aware `tokei` in pure Blood.
+/// Exit codes: 0 pass, 1 budget exceeded, 2 CLI/IO error.
+namespace btok
+
+pub const VERSION: str = "0.1.0"
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(long: "format", help: "Output format: table, json, md, toon", default: "table")
+    format: str,
+    @cli.Command(help: "Shorthand for --format json")
+    json: bool,
+    @cli.Command(help: "Show directory-level token rollup")
+    tree: bool,
+    @cli.Command(long: "top", help: "Show top N heaviest files by tokens", default: "0")
+    top: u64,
+    @cli.Command(long: "budget", help: "Fail with exit code 1 if total tokens exceed N (e.g. 128k)", default: "")
+    budget: str,
+    @cli.Command(long: "context", help: "Context window for %Ctx column (default 200k)", default: "200k")
+    context: str,
+    @cli.Command(help: "Only scan git-tracked files via .git/index")
+    tracked: bool,
+    @cli.Command(help: "Read newline-separated file paths from stdin")
+    stdin: bool,
+    @cli.Command(help: "Include hidden files and directories")
+    hidden: bool,
+    @cli.Command(long: "no-ignore", help: "Do not respect .gitignore/.ignore/.btokignore")
+    no_ignore: bool,
+    @cli.Command(long: "follow-symlinks", help: "Follow symlinks while walking")
+    follow_symlinks: bool,
+    @cli.Command(help: "Report git diff token delta instead of full scan")
+    diff: bool,
+    @cli.Command(long: "ref", help: "Git ref/range for --diff (e.g. main...HEAD, --cached)", default: "")
+    git_ref: str,
+    @cli.Command(long: "exact", help: "Exact BPE encoding via local vocab: o200k_base or cl100k_base", default: "")
+    exact: str,
+    @cli.Command(long: "vocab", help: "Explicit path to a .tiktoken vocab file", default: "")
+    vocab: str,
+    @cli.Command(long: "allow-unverified-vocab", help: "Skip SHA-256 check on local vocab files")
+    allow_unverified_vocab: bool,
+    @cli.Command(long: "completions", help: "Print shell completions: bash, zsh, or fish", default: "")
+    completions: str,
+    @cli.Command(positional: true, help: "Paths to scan (default: .)")
+    paths: Vec<str>,
+}
+
+fn parse_format(name: str, as_json: bool) -> Option<btok_core.Format> {
+    if as_json {
+        return .Some(.Json)
+    }
+    match btok_core.lang.lower_ascii(name) {
+        "table" => .Some(.Table),
+        "json" => .Some(.Json),
+        "md" | "markdown" => .Some(.Md),
+        "toon" => .Some(.Toon),
+        _ => .None,
+    }
+}
+
+fn parse_shell(name: str) -> Option<cli.Shell> {
+    match btok_core.lang.lower_ascii(name) {
+        "bash" => .Some(.Bash),
+        "zsh" => .Some(.Zsh),
+        "fish" => .Some(.Fish),
+        _ => .None,
+    }
+}
+
+fn write_stdout(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Core CLI execution returning process exit status (0 pass, 1 budget exceeded, 2 error).
+pub fn run_with_args(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random } {
+    let args = try {
+        cli.parse_versioned<Args>("btok", VERSION, raw_args)?
+    } catch {
+        u => { return cli.report(u) },
+    }
+
+    if args.completions.len() > 0 {
+        let .Some(sh) = parse_shell(args.completions) else {
+            std.sys.Stdio.eprintln("btok: unknown shell '${args.completions}' (expected bash, zsh, or fish)")
+            return 2
+        }
+        let spec = cli.root("btok", "Context-aware tokei in pure Blood")
+        Args.spec(mut spec, cli.ROOT_CMD)
+        let script = cli.complete(spec, sh)
+        if !write_stdout(script) { return 2 }
+        return 0
+    }
+
+    let .Some(fmt) = parse_format(args.format, args.json) else {
+        std.sys.Stdio.eprintln("btok: unknown format '${args.format}' (expected table, json, md, or toon)")
+        return 2
+    }
+
+    let .Some(ctx_win) = btok_core.tree.parse_token_count(args.context) else {
+        std.sys.Stdio.eprintln("btok: invalid --context value '${args.context}'")
+        return 2
+    }
+
+    let budget: Option<u64> = .None
+    if args.budget.len() > 0 {
+        let .Some(b) = btok_core.tree.parse_token_count(args.budget) else {
+            std.sys.Stdio.eprintln("btok: invalid --budget value '${args.budget}'")
+            return 2
+        }
+        budget = .Some(b)
+    }
+
+    if args.diff {
+        let dtext = try {
+            btok.diff.run_git_diff(args.git_ref)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("btok: git diff failed at '${e.path}'")
+                return 2
+            },
+        }
+        let drep = btok.diff.analyze_diff_text(dtext, args.git_ref, "~est")
+        let rendered = btok.diff.render(drep, fmt)
+        if !write_stdout(rendered) { return 2 }
+        return 0
+    }
+
+    let sip_key = std.crypto.SipKey.random() catch {
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("btok: warning: OS randomness unavailable; using fallback SipKey")
+            std.crypto.SipKey.from_bytes([0x62, 0x74, 0x6f, 0x6b, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+        },
+    }
+
+    let mode = if args.exact.len() > 0 { args.exact.clone() } else { "~est" }
+    let maybe_vocab: Option<btok_core.tok_bpe.Vocab> = .None
+    if args.exact.len() > 0 {
+        let v = try {
+            btok.vocab.load(args.exact, args.vocab, args.allow_unverified_vocab, sip_key)?
+        } catch {
+            btok.vocab.LoadError.MissingVocab { name } => {
+                std.sys.Stdio.eprintln("btok: vocab '$name' not found; pass --vocab PATH or set BTOK_VOCAB_DIR")
+                return 2
+            },
+            btok.vocab.LoadError.ChecksumMismatch { expected, actual } => {
+                std.sys.Stdio.eprintln("btok: vocab SHA-256 mismatch (expected $expected, got $actual); use --allow-unverified-vocab to override")
+                return 2
+            },
+            btok.vocab.LoadError.Io { message } => {
+                std.sys.Stdio.eprintln("btok: $message")
+                return 2
+            },
+            btok.vocab.LoadError.Parse { line } => {
+                std.sys.Stdio.eprintln("btok: invalid vocab line $line")
+                return 2
+            },
+        }
+        maybe_vocab = .Some(move v)
+    }
+
+    let dopts = btok.discover.DiscoverOptions {
+        paths: args.paths,
+        tracked: args.tracked,
+        from_stdin: args.stdin,
+        hidden: args.hidden,
+        no_ignore: args.no_ignore,
+        follow_symlinks: args.follow_symlinks,
+    }
+    let files = try {
+        btok.discover.collect_paths(dopts)?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("btok: failed to discover files at '$path'")
+            return 2
+        },
+        _ => {
+            std.sys.Stdio.eprintln("btok: failed to read git index")
+            return 2
+        },
+    }
+
+    let records = Vec.with_capacity<btok_core.tree.FileRecord>(files.len())
+    for p in files {
+        let bytes = std.sys.Fs.read(p) ?? continue
+        let rec_opt = if maybe_vocab is .Some(v) {
+            btok_core.analyze_bpe(p, bytes.view_of(), v)
+        } else {
+            btok_core.analyze_est(p, bytes.view_of())
+        }
+        if rec_opt is .Some(rec) {
+            records.push(move rec)
+        }
+    }
+
+    let ropts = btok_core.tree.ReportOptions {
+        mode: mode,
+        context_window: ctx_win,
+        budget: budget,
+        top_n: args.top,
+        show_tree: args.tree,
+    }
+    let report = btok_core.tree.build_report(records, ropts, sip_key)
+    let rendered = btok_core.format_report(report, fmt)
+    if !write_stdout(rendered) { return 2 }
+
+    if !report.budget_passed { 1 } else { 0 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_with_args(std.os.args())
+    }
+}

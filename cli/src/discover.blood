@@ -1,0 +1,104 @@
+/// File discovery using Blood's `pkg/walk` (`.gitignore` / `.ignore` / `.btokignore`),
+/// `pkg/git` (`--tracked`), explicit paths, and `--stdin`.
+namespace btok.discover
+
+pub struct DiscoverOptions {
+    paths: Vec<str>,
+    tracked: bool,
+    from_stdin: bool,
+    hidden: bool,
+    no_ignore: bool,
+    follow_symlinks: bool,
+}
+
+pub fn DiscoverOptions.default() -> DiscoverOptions {
+    DiscoverOptions {
+        paths: ["."],
+        tracked: false,
+        from_stdin: false,
+        hidden: false,
+        no_ignore: false,
+        follow_symlinks: false,
+    }
+}
+
+fn load_btokignore(root: str) -> Vec<walk.Glob> needs { std.sys.Fs } {
+    let out = Vec.new<walk.Glob>()
+    let ignore_path = std.path.join(root, ".btokignore")
+    let text = std.sys.Fs.read_text(ignore_path) ?? ""
+    if text.len() == 0 {
+        return out
+    }
+    for line in text.lines() {
+        let t = line.trim()
+        if t.len() == 0 || t.starts_with("#") {
+            continue
+        }
+        out.push(walk.Glob.parse(t))
+    }
+    out
+}
+
+/// Discover file paths according to `opts`.
+pub fn collect_paths(opts: DiscoverOptions) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, git.index.Error } {
+    let result = Vec.new<str>()
+
+    if opts.from_stdin {
+        let raw = std.sys.Stdio.read_all_bytes(16777216)?
+        let text = raw.to_str() ?? ""
+        for line in text.lines() {
+            let p = line.trim()
+            if p.len() > 0 {
+                result.push(p)
+            }
+        }
+        return result
+    }
+
+    let roots = if opts.paths.len() > 0 {
+        opts.paths
+    } else {
+        let fb = Vec.new<str>()
+        fb.push(".")
+        fb
+    }
+
+    if opts.tracked {
+        let root = roots[0].clone()
+        let (_repo, ix) = git.index.open_with(root, git.index.Options.default())?
+        for i in 0..ix.len() {
+            if ix.entry(i) is .Some(e) {
+                let rel_bytes = e.path(ix)
+                let rel = std.text.from_utf8_slice(rel_bytes) ?? ""
+                if rel.len() > 0 {
+                    let full = if root == "." { rel } else { std.path.join(root, rel) }
+                    result.push(move full)
+                }
+            }
+        }
+        return result
+    }
+
+    let wopts = walk.Options.new(roots)
+    wopts.hidden = opts.hidden
+    wopts.no_ignore = opts.no_ignore
+    if opts.no_ignore {
+        wopts.gitignore = .Never
+    } else {
+        let extra = load_btokignore(roots[0])
+        for g in extra {
+            wopts.excludes.push(g.clone())
+        }
+    }
+
+    let w = walk.Walk.new(wopts)
+    loop () {
+        let .Some(entry) = w.next() else { break }
+        if entry.kind is .File {
+            result.push(entry.path)
+        } else if opts.follow_symlinks && entry.kind is .Symlink {
+            result.push(entry.path)
+        }
+    }
+    result
+}

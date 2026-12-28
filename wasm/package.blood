@@ -1,0 +1,11 @@
+Package {
+    name: "btok_wasm"
+    caps: []
+    deps: [
+        Dep { name: "btok_core", source: .Path { path: "../core" } }
+    ]
+    ffi: Ffi {
+        symbols: ["btok_estimate", "btok_analyze_file"]
+        common: Link { ld_flags: ["--export-memory"] }
+    }
+}

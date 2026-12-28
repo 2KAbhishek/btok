@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood 0.0.25 and lld
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o install.sh
+          sh install.sh --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Verify locked packages
+        run: blood pkg lock --offline || blood pkg fetch
+      - name: Check, lint, and test
+        run: |
+          blood check
+          blood lint
+          blood test
+      - name: Build native release and freestanding Wasm
+        run: |
+          blood build btok.main --release -o target/btok
+          blood build btok_wasm --emit cdylib --opt z --target wasm32-unknown-unknown -o web/btok_core.wasm
+          ls -lh target/btok web/btok_core.wasm

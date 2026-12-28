@@ -1,0 +1,11 @@
+/// JSON formatter using Blood's built-in `std.json` and `@derive(std.Json)`.
+namespace btok_core.format.json
+
+/// Encode `report` as compact JSON with a trailing newline.
+pub fn render(report: btok_core.tree.Report) -> str {
+    let body = std.json.encode(report)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 1)
+    out.push_str(body)
+    out.push_byte(10)
+    out.to_str() ?? body
+}
