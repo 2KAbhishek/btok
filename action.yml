@@ -1,0 +1,223 @@
+name: "btok"
+description: "Context-aware LOC, LLM token counter, prompt-tax auditor, and CI budget gate."
+author: "2KAbhishek"
+
+branding:
+  icon: "bar-chart-2"
+  color: "green"
+
+inputs:
+  path:
+    description: "Path to scan (default: .)"
+    required: false
+    default: "."
+  budget:
+    description: "Maximum total tokens (e.g. 200k, 1.5m)"
+    required: false
+    default: ""
+  max-file-tokens:
+    description: "Maximum tokens allowed in any single file (e.g. 8k)"
+    required: false
+    default: ""
+  budget-delta:
+    description: "Maximum net added tokens in git diff (e.g. 5k)"
+    required: false
+    default: ""
+  context:
+    description: "Context window for %Ctx column (overrides model default)"
+    required: false
+    default: ""
+  model:
+    description: "Model preset for context window and $/read estimate (see btok --list-models)"
+    required: false
+    default: ""
+  exact:
+    description: "Exact BPE encoding using a local vocab file (o200k_base or cl100k_base)"
+    required: false
+    default: ""
+  diff-ref:
+    description: "Git ref or range for --diff (e.g. main...HEAD)"
+    required: false
+    default: ""
+  agents:
+    description: "Audit AI agent instruction files (--agents prompt tax report)"
+    required: false
+    default: "false"
+  comment:
+    description: "Create or update a single sticky PR comment on pull_request events"
+    required: false
+    default: "true"
+  fail-on-error:
+    description: "Fail the job when a budget or delta gate fails"
+    required: false
+    default: "true"
+  version:
+    description: "btok release tag to install (default: latest)"
+    required: false
+    default: "latest"
+
+outputs:
+  passed:
+    description: "Whether all active gates passed (true/false)"
+    value: ${{ steps.run.outputs.passed }}
+  total-tokens:
+    description: "Total token count from the scan"
+    value: ${{ steps.run.outputs.total-tokens }}
+  net-tokens:
+    description: "Net token delta when diff mode ran (empty otherwise)"
+    value: ${{ steps.run.outputs.net-tokens }}
+  report-path:
+    description: "Path to the generated Markdown report file"
+    value: ${{ steps.run.outputs.report-path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install btok
+      shell: bash
+      env:
+        BTOK_VERSION: ${{ inputs.version }}
+        BTOK_INSTALL_DIR: ${{ runner.temp }}/btok-bin
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        sh "$ACTION_PATH/scripts/install.sh"
+        echo "$BTOK_INSTALL_DIR" >> "$GITHUB_PATH"
+
+    - name: Run btok
+      id: run
+      shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_BUDGET: ${{ inputs.budget }}
+        INPUT_MAX_FILE_TOKENS: ${{ inputs.max-file-tokens }}
+        INPUT_BUDGET_DELTA: ${{ inputs.budget-delta }}
+        INPUT_CONTEXT: ${{ inputs.context }}
+        INPUT_MODEL: ${{ inputs.model }}
+        INPUT_EXACT: ${{ inputs.exact }}
+        INPUT_DIFF_REF: ${{ inputs.diff-ref }}
+        INPUT_AGENTS: ${{ inputs.agents }}
+        INPUT_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
+      run: |
+        set -euo pipefail
+        REPORT_MD="$RUNNER_TEMP/btok-report.md"
+        REPORT_JSON="$RUNNER_TEMP/btok-report.json"
+        DIFF_MD="$RUNNER_TEMP/btok-diff.md"
+        DIFF_JSON="$RUNNER_TEMP/btok-diff.json"
+
+        PASSED="true"
+        HARD_ERROR="false"
+        TOTAL_TOKENS=""
+        NET_TOKENS=""
+
+        COMMON_ARGS=()
+        if [ -n "$INPUT_CONTEXT" ]; then COMMON_ARGS+=(--context "$INPUT_CONTEXT"); fi
+        if [ -n "$INPUT_MODEL" ]; then COMMON_ARGS+=(--model "$INPUT_MODEL"); fi
+        if [ -n "$INPUT_EXACT" ]; then COMMON_ARGS+=(--exact "$INPUT_EXACT"); fi
+
+        SCAN_ARGS=("${COMMON_ARGS[@]}")
+        if [ "$INPUT_AGENTS" = "true" ]; then SCAN_ARGS+=(--agents); fi
+        if [ -n "$INPUT_BUDGET" ]; then SCAN_ARGS+=(--budget "$INPUT_BUDGET"); fi
+        if [ -n "$INPUT_MAX_FILE_TOKENS" ]; then SCAN_ARGS+=(--max-file-tokens "$INPUT_MAX_FILE_TOKENS"); fi
+        SCAN_ARGS+=("$INPUT_PATH")
+
+        set +e
+        btok --format md "${SCAN_ARGS[@]}" > "$REPORT_MD"
+        SCAN_RC=$?
+        set -e
+
+        if [ "$SCAN_RC" -eq 1 ]; then
+          PASSED="false"
+        elif [ "$SCAN_RC" -ne 0 ]; then
+          HARD_ERROR="true"
+          PASSED="false"
+        fi
+
+        if btok --format json "${SCAN_ARGS[@]}" > "$REPORT_JSON" 2>/dev/null || [ -s "$REPORT_JSON" ]; then
+          TOTAL_TOKENS="$(jq -r '.total_tokens // empty' "$REPORT_JSON" 2>/dev/null || true)"
+        fi
+
+        {
+          echo "<!-- btok-report -->"
+          if [ "$INPUT_AGENTS" = "true" ]; then
+            echo "## btok Agent Prompt-Tax Report"
+          else
+            echo "## btok Token Report"
+          fi
+          echo ""
+          cat "$REPORT_MD"
+        } > "$RUNNER_TEMP/btok-combined.md"
+
+        if [ -n "$INPUT_DIFF_REF" ] || [ -n "$INPUT_BUDGET_DELTA" ]; then
+          DIFF_ARGS=(--diff)
+          if [ -n "$INPUT_DIFF_REF" ]; then DIFF_ARGS+=(--ref "$INPUT_DIFF_REF"); fi
+          if [ -n "$INPUT_BUDGET_DELTA" ]; then DIFF_ARGS+=(--budget-delta "$INPUT_BUDGET_DELTA"); fi
+
+          set +e
+          btok --format md "${DIFF_ARGS[@]}" > "$DIFF_MD"
+          DIFF_RC=$?
+          set -e
+
+          if [ "$DIFF_RC" -eq 1 ]; then
+            PASSED="false"
+          elif [ "$DIFF_RC" -ne 0 ]; then
+            HARD_ERROR="true"
+            PASSED="false"
+          fi
+
+          if btok --format json "${DIFF_ARGS[@]}" > "$DIFF_JSON" 2>/dev/null || [ -s "$DIFF_JSON" ]; then
+            NET_TOKENS="$(jq -r '.net_tokens // empty' "$DIFF_JSON" 2>/dev/null || true)"
+          fi
+
+          {
+            echo ""
+            echo "### Diff Token Delta"
+            echo ""
+            cat "$DIFF_MD"
+          } >> "$RUNNER_TEMP/btok-combined.md"
+        fi
+
+        mv "$RUNNER_TEMP/btok-combined.md" "$REPORT_MD"
+        cat "$REPORT_MD" >> "$GITHUB_STEP_SUMMARY"
+
+        {
+          echo "passed=$PASSED"
+          echo "total-tokens=$TOTAL_TOKENS"
+          echo "net-tokens=$NET_TOKENS"
+          echo "report-path=$REPORT_MD"
+        } >> "$GITHUB_OUTPUT"
+
+        if [ "$HARD_ERROR" = "true" ]; then
+          echo "::error::btok encountered a CLI or IO error"
+          exit 2
+        fi
+        if [ "$PASSED" = "false" ] && [ "$INPUT_FAIL_ON_ERROR" = "true" ]; then
+          echo "::error::btok budget gate failed"
+          exit 1
+        fi
+
+    - name: Post sticky PR comment
+      if: ${{ always() && inputs.comment == 'true' && (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        REPORT_PATH: ${{ steps.run.outputs.report-path }}
+      run: |
+        set -euo pipefail
+        if [ -z "$PR_NUMBER" ] || [ ! -f "$REPORT_PATH" ]; then
+          echo "Skipping PR comment: missing PR number or report."
+          exit 0
+        fi
+        MARKER="<!-- btok-report -->"
+        EXISTING_ID="$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" --paginate --jq ".[] | select(.body | contains(\"$MARKER\")) | .id" 2>/dev/null | head -n 1 || true)"
+        if [ -n "$EXISTING_ID" ]; then
+          if ! gh api -X PATCH "repos/$REPO/issues/comments/$EXISTING_ID" -F body=@"$REPORT_PATH" >/dev/null 2>&1; then
+            echo "::warning::Could not update PR comment (likely read-only token); report is still in step summary."
+          fi
+        else
+          if ! gh api -X POST "repos/$REPO/issues/$PR_NUMBER/comments" -F body=@"$REPORT_PATH" >/dev/null 2>&1; then
+            echo "::warning::Could not create PR comment (likely read-only token); report is still in step summary."
+          fi
+        fi
