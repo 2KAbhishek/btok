@@ -86,7 +86,6 @@ jobs:
           from pathlib import Path
 
           tag = os.environ["TAG"]
-          version = tag.lstrip("v")
           sums = {}
           for line in Path("SHA256SUMS.txt").read_text().splitlines():
               parts = line.strip().split()
@@ -97,7 +96,6 @@ jobs:
               class Btok < Formula
                 desc "Context-aware LOC and LLM token counter"
                 homepage "https://github.com/2KAbhishek/btok"
-                version "{version}"
                 license "GPL-3.0-or-later"
 
                 on_macos do
