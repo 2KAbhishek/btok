@@ -26,46 +26,48 @@
 
 Love `tokei`, but keep hitting LLM context limits and wondering which files are eating your tokens? Well, me too!
 
-`btok` is a fast, zero-dependency CLI written in pure [Blood](https://github.com/anomalyco/blood) that counts lines of code (`code`, `comment`, `blank`), LLM tokens, and CI context-window budgets in a single **1.4 MB** native binary — plus a **19.1 KB gzipped** freestanding WebAssembly demo that runs right in your browser.
+`btok` is a fast, zero-dependency CLI written in pure [Blood](https://github.com/anomalyco/blood) that counts lines of code (`code`, `comment`, `blank`), LLM tokens, AI prompt tax, and CI context-window budgets in a single **2.1 MB** native binary — plus a **19.0 KB gzipped** freestanding WebAssembly demo you can **[try live in your browser](https://2kabhishek.github.io/btok/)**.
 
 ```text
-$ btok --top 5 --tree --budget 200k .
+$ btok --model sonnet --top 3 --tree .
 
- Language        Files       Code    Comment      Blank  Tokens (~est)      %Ctx
- ────────────────────────────────────────────────────────────────────────────────
- Blood              21       2.3k        105        215          29.1k     14.5%
- JavaScript          1        262          0         26           4.8k      2.4%
- CSS                 1        145          0         18           1.5k      0.7%
- HTML                1         82          0          6           1.4k      0.7%
- Shell               3         94          7         17           1.2k      0.6%
- Lockfile            1         46          0          0            548      0.3%
- Text                1         17          0          4            288      0.1%
- ────────────────────────────────────────────────────────────────────────────────
- Total              29       2.9k        112        286          38.8k     19.4%
+ Language        Files       Code    Comment      Blank  Tokens (~est)      %Ctx     $/read
+ ───────────────────────────────────────────────────────────────────────────────────────────
+ Blood              25       3.8k        154        338          50.4k     25.2%      $0.10
+ Text                1        553          0        121           9.3k      4.6%      $0.02
+ JavaScript          1        262          0         26           4.8k      2.4%    $0.0096
+ Markdown            1        129          0         53           3.5k      1.8%    $0.0070
+ YAML                1        202          0         21           2.6k      1.3%    $0.0053
+ CSS                 1        145          0         18           1.5k      0.7%    $0.0029
+ HTML                1         82          0          6           1.4k      0.7%    $0.0028
+ Shell               3         94          7         17           1.2k      0.6%    $0.0024
+ Lockfile            1        101          0          0           1.2k      0.6%    $0.0024
+ ───────────────────────────────────────────────────────────────────────────────────────────
+ Total              35       5.3k        161        600          75.9k     38.0%      $0.15
+ Pricing: claude-sonnet-5.6 ($2.00/1M input, ctx 200.0k)
 
  Directory rollup:
-   ./core/src                                 15.3k tok  (39.6%)
-   ./cli/src                                   8.6k tok  (22.2%)
-   ./web                                       7.7k tok  (19.7%)
+   ./core/src                                 23.7k tok  (31.2%)
+   ./cli/src                                  20.0k tok  (26.4%)
+   .                                          16.8k tok  (22.1%)
 
  Top token-heavy files:
-   1. ./web/host.js                               4.8k tok  (12.4%)
-   2. ./core/src/lang.blood                       3.8k tok  (9.9%)
-   3. ./core/src/tree.blood                       2.9k tok  (7.4%)
-
- Budget check: 38.8k / 200.0k PASS (161.2k remaining)
+   1. ./LICENSE                                   9.3k tok  (12.2%)
+   2. ./cli/src/tui.blood                         5.2k tok  (6.9%)
+   3. ./cli/src/main.blood                        4.9k tok  (6.4%)
 ```
 
 ## ✨ Features
 
 - **LOC + LLM Tokens Together**: Counts `code`, `comment` (nested block comments and Python docstrings included), `blank`, tokens, and `%Ctx` against a default `200k` context window across ~45 languages
 - **Two-Tier Tokenization (TLS-Free Runtime)**: Ships a fast, O(1)-memory UTF-8 estimator (`~est`) safe on huge minified files, plus optional exact BPE (`o200k_base` / `cl100k_base`) via local `.tiktoken` vocab files
+- **Prompt-Tax Auditor (`--agents`)**: Auto-scans `.cursor/`, `.github/`, `.opencode/`, and `.claude/` (plus opt-in `--global`), splits `always-loaded` vs `on-demand` instruction files, and estimates **1-turn** & **100-turn** cost
+- **Offline Model Presets (`--model`)**: Built-in aliases and input rates (as of 2026-12) for Claude, GPT, and Gemini (`--list-models`), with an opt-in `$/read` column and explicit `--context` / `--price-per-1m` overrides
+- **Interactive Explorer (`--tui`)**: `ncdu`-style terminal UI built on Blood's `pkg/tui` with drill-down (`Enter`/`l`), up (`h`/`Backspace`), sort (`t`/`c`/`n`), live filter (`/`), open in `$EDITOR` (`e`), `[lockfile]`/`[OVER]` tags, and `--agents --tui`
+- **CI Guardrails & GitHub Action**: `--budget`, `--max-file-tokens`, `--diff --budget-delta`, and `--check` (silent exit `0`, 1-line summary of **all** failed gates on exit `1`) — plus a composite `uses: 2KAbhishek/btok@v0.2.0` Action with step summaries and sticky PR comments
 - **Smart Discovery**: Powered by Blood's `pkg/walk` and `pkg/git` — honors `.gitignore`, `.ignore`, global ignore, and `.btokignore`, skips binaries via null-byte sniffing, tags lockfiles in `--top`, and supports `--tracked` and `--stdin`
-- **CI & Agent Budget Gates**: `--budget <N>` prints the full report with a `PASS`/`FAIL` summary and exits `1` on overflow (`0` pass, `2` CLI/IO error)
-- **Git Diff Token Deltas**: `--diff [--ref <REF>]` reports `+/-` line token deltas and impacted full-file context totals
-- **4 Output Formats**: Aligned terminal table (default), `--json`, `--format md`, and spec-compliant **`--format toon`** ([toon-format/spec](https://github.com/toon-format/spec))
-- **Shell Completions**: Built-in `btok --completions bash|zsh|fish` generated via Blood's `cli.complete`
-- **Freestanding Wasm Browser Demo**: `46 KB` raw / **`19.1 KB` gzipped** `btok_core.wasm` with zero host imports — paste code, drag-and-drop folders, or scan public GitHub repo URLs in `web/`
+- **4 Output Formats + Completions**: Aligned terminal table (default), `--json`, `--format md`, and spec-compliant **`--format toon`** ([toon-format/spec](https://github.com/toon-format/spec)), plus `btok --completions bash|zsh|fish`
+- **Freestanding Wasm Browser Demo**: `46 KB` raw / **`19.0 KB` gzipped** `btok_core.wasm` with zero host imports — **[try it live](https://2kabhishek.github.io/btok/)**, paste code, drag-and-drop folders, or scan public GitHub repo URLs
 
 ## ⚡ Setup
 
@@ -114,28 +116,57 @@ btok --exact o200k_base .
 ### 🚀 Usage
 
 ```bash
-btok                                  # scan current dir (table + %Ctx vs 200k)
-btok --budget 128k --top 10 .         # CI/agent gate (exit 1 if over 128k)
-btok --tracked --tree src/            # only git-tracked files + directory rollup
-btok --format toon .                  # compact spec-compliant TOON output
-btok --format md --top 5 .            # PR-comment-ready Markdown
-btok --json .                         # machine-readable JSON
-btok --diff --ref main...HEAD         # +/- token delta & impacted files
-find src -name '*.ts' | btok --stdin  # explicit file list from stdin
-btok --completions zsh > _btok        # shell completions (bash, zsh, fish)
+btok                                          # scan current dir (table + %Ctx vs 200k)
+btok --model sonnet --top 10 --tree .         # model preset, $/read column, rollup
+btok --list-models                            # built-in presets (prices as of 2026-12)
+btok --agents --model sonnet .                # audit always-loaded vs on-demand prompt tax
+btok --agents --global                        # also scan ~/.config/opencode & ~/.claude
+btok --tui                                    # interactive ncdu-style token explorer
+btok --agents --tui                           # explore agent instruction files in TUI
+btok --budget 128k --max-file-tokens 8k .     # evaluate all CI gates together
+btok --diff --ref main...HEAD --budget-delta 5k  # fail if net added tokens > 5k
+btok --budget 128k --check .                  # silent exit 0; 1-line summary on fail
+btok --format toon .                          # compact spec-compliant TOON output
+btok --format md --top 5 .                    # PR-comment-ready Markdown
+btok --json .                                 # machine-readable JSON
+btok --tracked --tree src/                    # only git-tracked files + directory rollup
+find src -name '*.ts' | btok --stdin          # explicit file list from stdin
+btok --completions zsh > _btok                # shell completions (bash, zsh, fish)
 ```
+
+#### 🤖 GitHub Action
+
+```yaml
+- uses: 2KAbhishek/btok@v0.2.0
+  with:
+    budget: 200k
+    max-file-tokens: 8k
+    budget-delta: 5k
+    diff-ref: origin/${{ github.base_ref }}...HEAD
+    model: sonnet
+    comment: "true" # updates one sticky <!-- btok-report --> PR comment
+```
+
+Inputs: `path`, `budget`, `max-file-tokens`, `budget-delta`, `context`, `model`, `exact`, `diff-ref`, `agents`, `comment`, `fail-on-error`, `version`.
+Outputs: `passed`, `total-tokens`, `net-tokens`, `report-path`.
 
 #### ⌨️ Key Flags
 
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--format` | `table` | Output format: `table`, `json`, `md`, `toon` (`--json` shorthand) |
-| `--context` | `200k` | Context window used for the `%Ctx` column |
+| `--model` / `--list-models` | — | Offline model preset (`sonnet`, `opus`, `gpt`, `gemini-pro`, etc.; prices as of 2026-12) |
+| `--price-per-1m` | — | Override input USD price per 1M tokens (e.g. `2.50`) |
+| `--context` | `200k` | Context window for `%Ctx` (overrides `--model` default) |
+| `--agents` / `--global` | `false` | Audit AI agent instruction files (opt-in user-level `~/.config/opencode`, `~/.claude`) |
+| `--tui` | `false` | Launch interactive `ncdu`-style token explorer (exits `2` on non-TTY) |
 | `--budget` | — | Exit `1` if total tokens exceed limit (e.g. `128k`, `1.5m`) |
+| `--max-file-tokens` | — | Exit `1` if any single file exceeds limit (e.g. `8k`) |
+| `--diff` / `--ref` / `--budget-delta` | `false` | Report git diff `+/-` token deltas and fail if net added tokens exceed limit |
+| `--check` / `--quiet` | `false` | Silent exit `0` on pass; 1-line summary listing every failed gate on exit `1` |
 | `--top` | `0` | Show the N heaviest files by tokens (tags lockfiles) |
 | `--tree` | `false` | Show directory-level token rollup |
 | `--tracked` | `false` | Scan only git-tracked files via `.git/index` (`pkg/git`) |
-| `--diff` / `--ref` | `false` | Report git diff `+/-` token deltas and impacted file totals |
 | `--exact` / `--vocab` | `~est` | Exact BPE mode (`o200k_base` / `cl100k_base`) from local file |
 | `--completions` | — | Generate shell completions for `bash`, `zsh`, or `fish` |
 
@@ -147,13 +178,14 @@ Run `./scripts/bench.sh <path>` to compare `btok` against `tokei`, `scc`, `cloc`
 
 ### 🌈 Inspiration
 
-I wanted a single, zero-dependency replacement for `cloc` (no Perl dependencies!), and with AI coding agents now part of every workflow, counting **lines + LLM tokens** together in one instant binary just made sense. Building it in Blood also let me test compiler-enforced `caps: []` boundaries and freestanding Wasm sizes firsthand.
+I wanted a single, zero-dependency replacement for `cloc` (no Perl dependencies!), and with AI coding agents now part of every workflow, counting **lines + LLM tokens + prompt tax** together in one instant binary just made sense. Building it in Blood also let me test compiler-enforced `caps: []` boundaries and freestanding Wasm sizes firsthand.
 
 ### 💡 Challenges/Learnings
 
 - Enforcing `caps: []` on `core/` and `wasm/` in `workspace.blood` caught host-effect leaks at compile time — including `std.SecureMap.new()` requiring `std.sys.Random`, solved by passing a `std.crypto.SipKey` into `with_key()`.
+- Isolating `pkg/tui` and `pkg/terminal` inside `cli/` kept `core/` and `wasm/` strictly pure, so adding a full interactive TUI, model presets, prompt-tax auditor, and CI guardrails left `web/btok_core.wasm` at **46 KB raw / 19.0 KB gzipped** with zero host imports.
 - Using Blood's `pkg/walk` and `pkg/git` avoided hand-rolling `.gitignore` and `.git/index` parsers while keeping `MemFs` and `Stdio.Capture` tests fast and deterministic.
-- `blood build --emit cdylib --opt z --target wasm32-unknown-unknown` produced a **46 KB raw / 19.1 KB gzipped** module with zero host imports.
+- Blood's linear type checking caught `terminal.WakeChannel` and `std.sync.Channel` cleanup right at compile time, solved cleanly with `defer`.
 
 ### 🧰 Tooling
 
