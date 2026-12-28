@@ -1,0 +1,328 @@
+/// Prompt-tax auditor (`btok --agents`) classifying AI agent configuration and rule files
+/// into `always-loaded` vs `on-demand` buckets.
+namespace btok_core.agents
+
+@derive(Copy, Eq)
+pub enum AgentKind {
+    AlwaysLoaded,
+    OnDemand,
+}
+
+@derive(std.Json)
+pub struct AgentFile {
+    path: str,
+    kind: str,
+    tokens: u64,
+    code: u64,
+    blank: u64,
+}
+
+@derive(std.Json)
+pub struct AgentReport {
+    mode: str,
+    context_window: u64,
+    has_price: bool,
+    price_cents_per_1m: u64,
+    model_name: str,
+    has_budget: bool,
+    budget: u64,
+    budget_passed: bool,
+    has_max_file_tokens: bool,
+    max_file_tokens: u64,
+    max_file_passed: bool,
+    all_gates_passed: bool,
+    always_tokens: u64,
+    on_demand_tokens: u64,
+    total_tokens: u64,
+    always_files: Vec<AgentFile>,
+    on_demand_files: Vec<AgentFile>,
+    over_limit_files: Vec<AgentFile>,
+}
+
+fn normalize_lower(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 92 {
+            out.push_byte(47)
+        } else if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Known hidden dot-dirs auto-included during `btok --agents` scans.
+pub fn known_dot_dirs() -> Vec<str> {
+    [".cursor", ".github", ".opencode", ".claude"]
+}
+
+/// Classify a file path as an always-loaded or on-demand agent instruction file.
+/// Returns `None` if the path is not a recognized agent instruction/rule file.
+pub fn classify(path: str) -> Option<AgentKind> {
+    let norm = normalize_lower(path)
+    let base = btok_core.lang.basename(norm)
+
+    // Always-loaded prompt-tax files (sent every turn).
+    match base {
+        "agents.md" | "claude.md" | "gemini.md" | ".cursorrules" | "opencode.json" | "opencode.jsonc" => {
+            return .Some(.AlwaysLoaded)
+        },
+        "copilot-instructions.md" => {
+            if norm.contains(".github/") {
+                return .Some(.AlwaysLoaded)
+            }
+        },
+        _ => (),
+    }
+
+    // On-demand skills, rules, agents, and commands.
+    if base == "skill.md" {
+        return .Some(.OnDemand)
+    }
+    if norm.contains(".cursor/rules/")
+        || norm.contains(".opencode/agents/")
+        || norm.contains(".opencode/commands/")
+        || norm.contains(".opencode/skills/")
+        || norm.contains(".claude/commands/")
+        || norm.contains(".claude/skills/")
+        || norm.contains(".claude/agents/")
+    {
+        return .Some(.OnDemand)
+    }
+
+    .None
+}
+
+/// Build an AgentReport from scanned FileRecords matching `classify`.
+pub fn build_report(records: Vec<btok_core.tree.FileRecord>, opts: btok_core.tree.ReportOptions) -> AgentReport {
+    let always_files = Vec.new<AgentFile>()
+    let on_demand_files = Vec.new<AgentFile>()
+    let over_limit = Vec.new<AgentFile>()
+    let always_tok: u64 = 0
+    let on_demand_tok: u64 = 0
+    let has_max = opts.max_file_tokens.is_some()
+    let max_val = opts.max_file_tokens ?? 0
+
+    for r in records {
+        let .Some(kind) = classify(r.path) else { continue }
+        let kind_str = match kind {
+            .AlwaysLoaded => "always-loaded",
+            .OnDemand => "on-demand",
+        }
+        let af = AgentFile {
+            path: r.path.clone(),
+            kind: kind_str,
+            tokens: r.tokens,
+            code: r.code,
+            blank: r.blank,
+        }
+        if has_max && r.tokens > max_val {
+            over_limit.push(af.clone())
+        }
+        match kind {
+            .AlwaysLoaded => {
+                always_tok += r.tokens
+                always_files.push(move af)
+            },
+            .OnDemand => {
+                on_demand_tok += r.tokens
+                on_demand_files.push(move af)
+            },
+        }
+    }
+
+    always_files.sort_by { a, b =>
+        if a.tokens > b.tokens { .Less }
+        else if a.tokens < b.tokens { .Greater }
+        else if a.path < b.path { .Less }
+        else if a.path > b.path { .Greater }
+        else { .Equal }
+    }
+    on_demand_files.sort_by { a, b =>
+        if a.tokens > b.tokens { .Less }
+        else if a.tokens < b.tokens { .Greater }
+        else if a.path < b.path { .Less }
+        else if a.path > b.path { .Greater }
+        else { .Equal }
+    }
+    over_limit.sort_by { a, b =>
+        if a.tokens > b.tokens { .Less }
+        else if a.tokens < b.tokens { .Greater }
+        else if a.path < b.path { .Less }
+        else if a.path > b.path { .Greater }
+        else { .Equal }
+    }
+
+    let total = always_tok + on_demand_tok
+    let has_budget = opts.budget.is_some()
+    let budget_val = opts.budget ?? 0
+    let budget_passed = if has_budget { always_tok <= budget_val } else { true }
+    let max_file_passed = if has_max { over_limit.len() == 0 } else { true }
+
+    AgentReport {
+        mode: opts.mode.clone(),
+        context_window: opts.context_window,
+        has_price: opts.has_price,
+        price_cents_per_1m: opts.price_cents_per_1m,
+        model_name: opts.model_name.clone(),
+        has_budget: has_budget,
+        budget: budget_val,
+        budget_passed: budget_passed,
+        has_max_file_tokens: has_max,
+        max_file_tokens: max_val,
+        max_file_passed: max_file_passed,
+        all_gates_passed: budget_passed && max_file_passed,
+        always_tokens: always_tok,
+        on_demand_tokens: on_demand_tok,
+        total_tokens: total,
+        always_files: move always_files,
+        on_demand_files: move on_demand_files,
+        over_limit_files: move over_limit,
+    }
+}
+
+/// Concise 1-line failure summary for `--agents --check`.
+pub fn format_check_summary(rep: AgentReport) -> str {
+    if rep.all_gates_passed {
+        return ""
+    }
+    let parts = Vec.new<str>()
+    if rep.has_budget && !rep.budget_passed {
+        parts.push("always-loaded ${btok_core.tree.format_compact(rep.always_tokens)} > budget ${btok_core.tree.format_compact(rep.budget)}")
+    }
+    if rep.has_max_file_tokens && !rep.max_file_passed {
+        parts.push("${rep.over_limit_files.len()} file(s) > max-file-tokens ${btok_core.tree.format_compact(rep.max_file_tokens)}")
+    }
+    "btok --agents FAIL: ${std.text.join(parts, "; ")}\n"
+}
+
+fn pad_r(mut out: std.bytes.Bytes, s: str, w: u64) {
+    out.push_str(s)
+    if s.len() < w {
+        for _ in 0..(w - s.len()) {
+            out.push_byte(32)
+        }
+    }
+}
+
+fn pad_l(mut out: std.bytes.Bytes, s: str, w: u64) {
+    if s.len() < w {
+        for _ in 0..(w - s.len()) {
+            out.push_byte(32)
+        }
+    }
+    out.push_str(s)
+}
+
+/// Render an `AgentReport` in table, json, md, or toon format.
+pub fn render(rep: AgentReport, fmt: btok_core.Format) -> str {
+    match fmt {
+        .Json => {
+            let s = std.json.encode(rep)
+            "$s\n"
+        },
+        .Toon => {
+            let delim: u8 = 44
+            let out = std.bytes.Bytes.with_capacity(512)
+            out.push_str("mode: ")
+            btok_core.format.toon.push_string(mut out, rep.mode, delim)
+            out.push_str("\nalways_tokens: ${rep.always_tokens}\n")
+            out.push_str("on_demand_tokens: ${rep.on_demand_tokens}\n")
+            out.push_str("total_tokens: ${rep.total_tokens}\n")
+            if rep.has_budget {
+                out.push_str("budget: ${rep.budget}\nbudget_passed: ${if rep.budget_passed { "true" } else { "false" }}\n")
+            }
+            if rep.has_max_file_tokens {
+                out.push_str("max_file_tokens: ${rep.max_file_tokens}\nmax_file_passed: ${if rep.max_file_passed { "true" } else { "false" }}\n")
+            }
+            out.push_str("always_files[${rep.always_files.len()}]{path,tokens}:\n")
+            for f in rep.always_files {
+                out.push_str("  ")
+                btok_core.format.toon.push_string(mut out, f.path, delim)
+                out.push_str(",${f.tokens}\n")
+            }
+            out.push_str("on_demand_files[${rep.on_demand_files.len()}]{path,tokens}:\n")
+            for f in rep.on_demand_files {
+                out.push_str("  ")
+                btok_core.format.toon.push_string(mut out, f.path, delim)
+                out.push_str(",${f.tokens}\n")
+            }
+            out.to_str() ?? ""
+        },
+        .Md => {
+            let out = std.bytes.Bytes.with_capacity(512)
+            out.push_str("### Agent Prompt-Tax Audit (`${rep.mode}`)\n\n")
+            out.push_str("- **Always-loaded (every turn):** ${btok_core.tree.format_compact(rep.always_tokens)} tok (${btok_core.tree.format_pct(rep.always_tokens, rep.context_window)} of ${btok_core.tree.format_compact(rep.context_window)})")
+            if rep.has_price {
+                let c1 = btok_core.models.format_cost(rep.always_tokens, rep.price_cents_per_1m)
+                let c100 = btok_core.models.format_cost(rep.always_tokens * 100, rep.price_cents_per_1m)
+                out.push_str(" · $c1/turn · $c100/100 turns")
+            }
+            out.push_str("\n- **On-demand (skills/rules/commands):** ${btok_core.tree.format_compact(rep.on_demand_tokens)} tok\n\n")
+            out.push_str("| Kind | File | Tokens | %Ctx |\n| :--- | :--- | ---: | ---: |\n")
+            for f in rep.always_files {
+                out.push_str("| always-loaded | `${f.path}` | ${f.tokens} | ${btok_core.tree.format_pct(f.tokens, rep.context_window)} |\n")
+            }
+            for f in rep.on_demand_files {
+                out.push_str("| on-demand | `${f.path}` | ${f.tokens} | ${btok_core.tree.format_pct(f.tokens, rep.context_window)} |\n")
+            }
+            if rep.has_budget {
+                out.push_str("\n**Always-loaded budget:** ${rep.always_tokens} / ${rep.budget} **${if rep.budget_passed { "PASS" } else { "FAIL" }}**\n")
+            }
+            if rep.has_max_file_tokens {
+                out.push_str("\n**Max file tokens:** <= ${rep.max_file_tokens} **${if rep.max_file_passed { "PASS" } else { "FAIL" }}**\n")
+            }
+            out.to_str() ?? ""
+        },
+        .Table => {
+            let out = std.bytes.Bytes.with_capacity(768)
+            let tax_tok = btok_core.tree.format_compact(rep.always_tokens)
+            let pct = btok_core.tree.format_pct(rep.always_tokens, rep.context_window)
+            out.push_str(" Prompt-Tax Audit (${rep.mode}) — always-loaded: $tax_tok tok ($pct of ${btok_core.tree.format_compact(rep.context_window)})\n")
+            if rep.has_price {
+                let c1 = btok_core.models.format_cost(rep.always_tokens, rep.price_cents_per_1m)
+                let c100 = btok_core.models.format_cost(rep.always_tokens * 100, rep.price_cents_per_1m)
+                let label = if rep.model_name.len() > 0 { rep.model_name } else { "custom" }
+                out.push_str(" Cost ($label): $c1 / turn  ·  $c100 / 100 turns\n")
+            }
+            out.push_str("\n Always-loaded (${rep.always_files.len()} file(s), $tax_tok tok):\n")
+            if rep.always_files.len() == 0 {
+                out.push_str("   (none)\n")
+            } else {
+                for f in rep.always_files {
+                    let over = if rep.has_max_file_tokens && f.tokens > rep.max_file_tokens { " [OVER]" } else { "" }
+                    out.push_str("   ")
+                    pad_r(mut out, f.path, 42)
+                    out.push_str("  ")
+                    pad_l(mut out, btok_core.tree.format_compact(f.tokens), 8)
+                    out.push_str(" tok$over\n")
+                }
+            }
+            out.push_str("\n On-demand (${rep.on_demand_files.len()} file(s), ${btok_core.tree.format_compact(rep.on_demand_tokens)} tok):\n")
+            if rep.on_demand_files.len() == 0 {
+                out.push_str("   (none)\n")
+            } else {
+                for f in rep.on_demand_files {
+                    let over = if rep.has_max_file_tokens && f.tokens > rep.max_file_tokens { " [OVER]" } else { "" }
+                    out.push_str("   ")
+                    pad_r(mut out, f.path, 42)
+                    out.push_str("  ")
+                    pad_l(mut out, btok_core.tree.format_compact(f.tokens), 8)
+                    out.push_str(" tok$over\n")
+                }
+            }
+            if rep.has_budget {
+                let st = if rep.budget_passed { "PASS" } else { "FAIL" }
+                out.push_str("\n Budget check (always-loaded): ${btok_core.tree.format_compact(rep.always_tokens)} / ${btok_core.tree.format_compact(rep.budget)} $st\n")
+            }
+            if rep.has_max_file_tokens {
+                let st = if rep.max_file_passed { "PASS" } else { "FAIL (${rep.over_limit_files.len()} over)" }
+                out.push_str(" Max file check: <= ${btok_core.tree.format_compact(rep.max_file_tokens)} tok $st\n")
+            }
+            out.to_str() ?? ""
+        },
+    }
+}

@@ -41,6 +41,10 @@ pub struct ReportOptions {
     mode: str,
     context_window: u64,
     budget: Option<u64>,
+    max_file_tokens: Option<u64>,
+    has_price: bool,
+    price_cents_per_1m: u64,
+    model_name: str,
     top_n: u64,
     show_tree: bool,
 }
@@ -50,6 +54,10 @@ pub fn ReportOptions.default() -> ReportOptions {
         mode: "~est",
         context_window: DEFAULT_CONTEXT_WINDOW,
         budget: .None,
+        max_file_tokens: .None,
+        has_price: false,
+        price_cents_per_1m: 0,
+        model_name: "",
         top_n: 0,
         show_tree: false,
     }
@@ -59,9 +67,16 @@ pub fn ReportOptions.default() -> ReportOptions {
 pub struct Report {
     mode: str,
     context_window: u64,
+    has_price: bool,
+    price_cents_per_1m: u64,
+    model_name: str,
     has_budget: bool,
     budget: u64,
     budget_passed: bool,
+    has_max_file_tokens: bool,
+    max_file_tokens: u64,
+    max_file_passed: bool,
+    all_gates_passed: bool,
     total_files: u64,
     total_code: u64,
     total_comment: u64,
@@ -69,6 +84,7 @@ pub struct Report {
     total_tokens: u64,
     langs: Vec<LangSummary>,
     top_files: Vec<FileRecord>,
+    over_limit_files: Vec<FileRecord>,
     tree_nodes: Vec<TreeNode>,
 }
 
@@ -309,16 +325,42 @@ pub fn build_report(records: Vec<FileRecord>, opts: ReportOptions, sip_key: std.
         }
     }
 
+    let has_max = opts.max_file_tokens.is_some()
+    let max_val = opts.max_file_tokens ?? 0
+    let over_limit_files = Vec.new<FileRecord>()
+    if has_max {
+        for r in records {
+            if r.tokens > max_val {
+                over_limit_files.push(r.clone())
+            }
+        }
+        over_limit_files.sort_by { a, b =>
+            if a.tokens > b.tokens { .Less }
+            else if a.tokens < b.tokens { .Greater }
+            else if a.path < b.path { .Less }
+            else if a.path > b.path { .Greater }
+            else { .Equal }
+        }
+    }
+
     let has_budget = opts.budget.is_some()
     let budget_val = opts.budget ?? 0
     let budget_passed = if has_budget { total_tokens <= budget_val } else { true }
+    let max_file_passed = if has_max { over_limit_files.len() == 0 } else { true }
 
     Report {
         mode: opts.mode.clone(),
         context_window: opts.context_window,
+        has_price: opts.has_price,
+        price_cents_per_1m: opts.price_cents_per_1m,
+        model_name: opts.model_name.clone(),
         has_budget: has_budget,
         budget: budget_val,
         budget_passed: budget_passed,
+        has_max_file_tokens: has_max,
+        max_file_tokens: max_val,
+        max_file_passed: max_file_passed,
+        all_gates_passed: budget_passed && max_file_passed,
         total_files: total_files,
         total_code: total_code,
         total_comment: total_comment,
@@ -326,6 +368,22 @@ pub fn build_report(records: Vec<FileRecord>, opts: ReportOptions, sip_key: std.
         total_tokens: total_tokens,
         langs: move langs,
         top_files: move top_files,
+        over_limit_files: move over_limit_files,
         tree_nodes: move tree_nodes,
     }
+}
+
+/// Format a concise 1-line summary of all failed guardrails for `--check`.
+pub fn format_check_summary(report: Report) -> str {
+    if report.all_gates_passed {
+        return ""
+    }
+    let parts = Vec.new<str>()
+    if report.has_budget && !report.budget_passed {
+        parts.push("total ${format_compact(report.total_tokens)} > budget ${format_compact(report.budget)}")
+    }
+    if report.has_max_file_tokens && !report.max_file_passed {
+        parts.push("${report.over_limit_files.len()} file(s) > max-file-tokens ${format_compact(report.max_file_tokens)}")
+    }
+    "btok FAIL: ${std.text.join(parts, "; ")}\n"
 }

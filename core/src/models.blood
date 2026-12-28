@@ -1,0 +1,175 @@
+/// Built-in offline LLM model presets (prices as of 2026-12) and cost calculation.
+/// Uses integer cents per 1M input tokens so math is exact and Wasm-friendly.
+namespace btok_core.models
+
+pub struct ModelPreset {
+    id: str,
+    alias: str,
+    context_window: u64,
+    input_cents_per_1m: u64,
+}
+
+/// Return all built-in Dec 2026 model presets.
+pub fn presets() -> Vec<ModelPreset> {
+    [
+        ModelPreset { id: "claude-sonnet-5.6", alias: "sonnet", context_window: 200000, input_cents_per_1m: 200 },
+        ModelPreset { id: "claude-opus-5.6", alias: "opus", context_window: 200000, input_cents_per_1m: 400 },
+        ModelPreset { id: "claude-haiku-5.5", alias: "haiku", context_window: 200000, input_cents_per_1m: 10 },
+        ModelPreset { id: "claude-fable-5.2", alias: "fable", context_window: 200000, input_cents_per_1m: 800 },
+        ModelPreset { id: "gpt-6.3-astra", alias: "astra", context_window: 1050000, input_cents_per_1m: 800 },
+        ModelPreset { id: "gpt-6.2-sol", alias: "gpt", context_window: 1050000, input_cents_per_1m: 200 },
+        ModelPreset { id: "gpt-6-luna", alias: "luna", context_window: 1050000, input_cents_per_1m: 10 },
+        ModelPreset { id: "gpt-5.5", alias: "", context_window: 400000, input_cents_per_1m: 500 },
+        ModelPreset { id: "gpt-5.4", alias: "", context_window: 400000, input_cents_per_1m: 250 },
+        ModelPreset { id: "gemini-4-carbon", alias: "gemini-carbon", context_window: 1000000, input_cents_per_1m: 400 },
+        ModelPreset { id: "gemini-4-neon", alias: "gemini-neon", context_window: 1000000, input_cents_per_1m: 300 },
+        ModelPreset { id: "gemini-4-hydrogen", alias: "gemini-flash", context_window: 1000000, input_cents_per_1m: 150 },
+        ModelPreset { id: "gemini-3.1-pro", alias: "gemini-pro", context_window: 1000000, input_cents_per_1m: 200 },
+    ]
+}
+
+/// Look up a model preset by exact ID or short alias (case-insensitive).
+pub fn lookup(raw: str) -> Option<ModelPreset> {
+    let q = btok_core.lang.lower_ascii(raw.trim())
+    if q.len() == 0 {
+        return .None
+    }
+    for p in presets() {
+        if q == p.id || (p.alias.len() > 0 && q == p.alias) {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+/// Parse a USD price per 1M tokens (e.g. "2.50", "$0.10", "4") into integer cents.
+pub fn parse_price_cents(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.len() == 0 {
+        return .None
+    }
+    let start: u64 = if s.byte(0) == 36 { 1 } else { 0 }
+    if start >= s.len() {
+        return .None
+    }
+    let dollars: u64 = 0
+    let cents: u64 = 0
+    let cent_digits: u64 = 0
+    let seen_dot = false
+    let seen_digit = false
+
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b == 46 {
+            if seen_dot {
+                return .None
+            }
+            seen_dot = true
+            continue
+        }
+        if b < 48 || b > 57 {
+            return .None
+        }
+        seen_digit = true
+        let d = (b - 48).to_u64()
+        if !seen_dot {
+            dollars = dollars * 10 + d
+        } else if cent_digits < 2 {
+            cents = cents * 10 + d
+            cent_digits += 1
+        }
+    }
+    if !seen_digit {
+        return .None
+    }
+    if cent_digits == 1 {
+        cents *= 10
+    }
+    .Some(dollars * 100 + cents)
+}
+
+/// Format cents (e.g. 200 -> "$2.00", 10 -> "$0.10").
+pub fn format_rate_cents(cents: u64) -> str {
+    let dollars = cents / 100
+    let rem = cents % 100
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_byte(36)
+    out.push_u64(dollars)
+    out.push_byte(46)
+    if rem < 10 {
+        out.push_byte(48)
+    }
+    out.push_u64(rem)
+    out.to_str() ?? ""
+}
+
+/// Estimate input cost in USD for `tokens` at `cents_per_1m`.
+/// Shows 4 decimals for tiny reads (< $0.01) and 2 decimals otherwise.
+pub fn format_cost(tokens: u64, cents_per_1m: u64) -> str {
+    // 1 micro-dollar = 1/1,000,000 USD.
+    // tokens * cents_per_1m / 100 = tenths of micro? No:
+    // usd = tokens * (cents_per_1m / 100) / 1,000,000 = tokens * cents_per_1m / 100,000,000.
+    // In ten-thousandths of a dollar ($0.0001 units): (tokens * cents_per_1m) / 10,000.
+    if tokens == 0 || cents_per_1m == 0 {
+        return "$0.00"
+    }
+    let ten_k = (tokens * cents_per_1m + 5000) / 10000
+    if ten_k < 100 {
+        let frac = ten_k
+        if frac < 10 { return "$0.000$frac" }
+        return "$0.00$frac"
+    }
+    let cents = (tokens * cents_per_1m + 500000) / 1000000
+    format_rate_cents(cents)
+}
+
+fn pad_r(mut out: std.bytes.Bytes, s: str, w: u64) {
+    out.push_str(s)
+    if s.len() < w {
+        for _ in 0..(w - s.len()) {
+            out.push_byte(32)
+        }
+    }
+}
+
+fn pad_l(mut out: std.bytes.Bytes, s: str, w: u64) {
+    if s.len() < w {
+        for _ in 0..(w - s.len()) {
+            out.push_byte(32)
+        }
+    }
+    out.push_str(s)
+}
+
+/// Format the `--list-models` table (offline, pinned to 2026-12 pricing).
+pub fn format_model_table() -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("Built-in model presets (input prices as of 2026-12, offline):\n\n ")
+    pad_r(mut out, "Model ID", 20)
+    out.push_str("  ")
+    pad_r(mut out, "Alias", 14)
+    out.push_str("  ")
+    pad_l(mut out, "Input $/1M", 10)
+    out.push_str("  ")
+    pad_l(mut out, "Context", 8)
+    out.push_str("\n ")
+    for _ in 0..58 {
+        out.push_str("─")
+    }
+    out.push_str("\n")
+
+    for p in presets() {
+        let alias = if p.alias.len() > 0 { p.alias } else { "-" }
+        out.push_str(" ")
+        pad_r(mut out, p.id, 20)
+        out.push_str("  ")
+        pad_r(mut out, alias, 14)
+        out.push_str("  ")
+        pad_l(mut out, format_rate_cents(p.input_cents_per_1m), 10)
+        out.push_str("  ")
+        pad_l(mut out, btok_core.tree.format_compact(p.context_window), 8)
+        out.push_str("\n")
+    }
+    out.push_str("\nOverride with --context <N> or --price-per-1m <USD>.\n")
+    out.to_str() ?? ""
+}

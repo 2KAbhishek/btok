@@ -128,27 +128,99 @@ test "report formats render table, json, md, and toon" {
         mode: "~est",
         context_window: 200000,
         budget: .Some(10),
+        max_file_tokens: .Some(5),
+        has_price: true,
+        price_cents_per_1m: 200,
+        model_name: "claude-sonnet-5.6",
         top_n: 2,
         show_tree: true,
     }
     let rep = btok_core.tree.build_report([move r1, move r2], opts, test_key())
     assert rep.total_files == 2
     assert !rep.budget_passed
+    assert !rep.max_file_passed
+    assert !rep.all_gates_passed
 
     let tbl = btok_core.format_report(rep, .Table)
     assert tbl.contains("Blood")
     assert tbl.contains("[lockfile]")
+    assert tbl.contains("$/read")
     assert tbl.contains("FAIL")
+    assert tbl.contains("Max file check:")
+
+    let summary = btok_core.tree.format_check_summary(rep)
+    assert summary.contains("budget")
+    assert summary.contains("max-file-tokens")
 
     let js = btok_core.format_report(rep, .Json)
     let _decoded: btok_core.tree.Report = std.json.decode(js)?
 
     let md = btok_core.format_report(rep, .Md)
     assert md.contains("| Language |")
+    assert md.contains("$/read")
     assert md.contains("lockfile")
 
     let tn = btok_core.format_report(rep, .Toon)
     assert tn.contains("mode: ~est")
+    assert tn.contains("model: claude-sonnet-5.6")
     assert tn.contains("langs[2]{name,files,code,comment,blank,tokens}:")
     assert tn.contains("budget_passed: false")
+    assert tn.contains("max_file_passed: false")
+}
+
+test "model presets lookup, price parsing, and cost formatting" {
+    let .Some(sonnet) = btok_core.models.lookup("sonnet") else { assert false; return }
+    assert sonnet.id == "claude-sonnet-5.6"
+    assert sonnet.input_cents_per_1m == 200
+    assert sonnet.context_window == 200000
+
+    let .Some(astra) = btok_core.models.lookup("GPT-6.3-ASTRA") else { assert false; return }
+    assert astra.context_window == 1050000
+    assert astra.input_cents_per_1m == 800
+
+    assert btok_core.models.lookup("nonexistent").is_none()
+    assert (btok_core.models.parse_price_cents("$2.50") ?? 0) == 250
+    assert (btok_core.models.parse_price_cents("0.10") ?? 0) == 10
+    assert (btok_core.models.parse_price_cents("4") ?? 0) == 400
+    assert btok_core.models.parse_price_cents("abc").is_none()
+
+    assert btok_core.models.format_cost(1000000, 200) == "$2.00"
+    assert btok_core.models.format_cost(100000, 200) == "$0.20"
+    assert btok_core.models.format_cost(2000, 200) == "$0.0040"
+    assert btok_core.models.format_model_table().contains("2026-12")
+}
+
+test "agent classifier separates always-loaded and on-demand prompt tax" {
+    assert btok_core.agents.classify("AGENTS.md") is .Some(.AlwaysLoaded)
+    assert btok_core.agents.classify("sub/CLAUDE.md") is .Some(.AlwaysLoaded)
+    assert btok_core.agents.classify(".github/copilot-instructions.md") is .Some(.AlwaysLoaded)
+    assert btok_core.agents.classify("opencode.jsonc") is .Some(.AlwaysLoaded)
+    assert btok_core.agents.classify(".cursor/rules/style.mdc") is .Some(.OnDemand)
+    assert btok_core.agents.classify(".opencode/skills/blood/SKILL.md") is .Some(.OnDemand)
+    assert btok_core.agents.classify("src/main.blood").is_none()
+
+    let .Some(a1) = btok_core.analyze_est("AGENTS.md", b"# rules\nBe concise and verify every change.\n") else { assert false; return }
+    let .Some(a2) = btok_core.analyze_est(".cursor/rules/ts.mdc", b"Use strict TypeScript.\n") else { assert false; return }
+    let .Some(a3) = btok_core.analyze_est("src/app.ts", b"export const x = 1\n") else { assert false; return }
+
+    let opts = btok_core.tree.ReportOptions {
+        mode: "~est",
+        context_window: 200000,
+        budget: .Some(5),
+        max_file_tokens: .Some(100),
+        has_price: true,
+        price_cents_per_1m: 200,
+        model_name: "sonnet",
+        top_n: 0,
+        show_tree: false,
+    }
+    let arep = btok_core.agents.build_report([move a1, move a2, move a3], opts)
+    assert arep.always_files.len() == 1
+    assert arep.on_demand_files.len() == 1
+    assert !arep.budget_passed
+    assert arep.max_file_passed
+    let tbl = btok_core.agents.render(arep, .Table)
+    assert tbl.contains("100 turns")
+    assert tbl.contains("Always-loaded")
+    assert tbl.contains("On-demand")
 }

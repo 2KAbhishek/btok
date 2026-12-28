@@ -39,7 +39,8 @@ pub fn render(report: btok_core.tree.Report) -> str {
     let w_num: u64 = 9
     let w_files: u64 = 7
     let w_ctx: u64 = 8
-    let sep_len = 1 + w_lang + w_files + w_num * 3 + w_tok + w_ctx + 12
+    let w_cost: u64 = 9
+    let sep_len = 1 + w_lang + w_files + w_num * 3 + w_tok + w_ctx + 12 + (if report.has_price { w_cost + 2 } else { 0 })
 
     out.push_str(" ")
     pad_right(mut out, "Language", w_lang)
@@ -55,6 +56,10 @@ pub fn render(report: btok_core.tree.Report) -> str {
     pad_left(mut out, tok_hdr, w_tok)
     out.push_str("  ")
     pad_left(mut out, "%Ctx", w_ctx)
+    if report.has_price {
+        out.push_str("  ")
+        pad_left(mut out, "$/read", w_cost)
+    }
     out.push_str("\n ")
     repeat_char(mut out, "─", sep_len)
     out.push_str("\n")
@@ -75,6 +80,10 @@ pub fn render(report: btok_core.tree.Report) -> str {
         pad_left(mut out, btok_core.tree.format_compact(l.tokens), w_tok)
         out.push_str("  ")
         pad_left(mut out, pct, w_ctx)
+        if report.has_price {
+            out.push_str("  ")
+            pad_left(mut out, btok_core.models.format_cost(l.tokens, report.price_cents_per_1m), w_cost)
+        }
         out.push_str("\n")
     }
 
@@ -94,7 +103,16 @@ pub fn render(report: btok_core.tree.Report) -> str {
     pad_left(mut out, btok_core.tree.format_compact(report.total_tokens), w_tok)
     out.push_str("  ")
     pad_left(mut out, btok_core.tree.format_pct(report.total_tokens, report.context_window), w_ctx)
+    if report.has_price {
+        out.push_str("  ")
+        pad_left(mut out, btok_core.models.format_cost(report.total_tokens, report.price_cents_per_1m), w_cost)
+    }
     out.push_str("\n")
+
+    if report.has_price {
+        let label = if report.model_name.len() > 0 { report.model_name } else { "custom" }
+        out.push_str(" Pricing: $label (${btok_core.models.format_rate_cents(report.price_cents_per_1m)}/1M input, ctx ${btok_core.tree.format_compact(report.context_window)})\n")
+    }
 
     if report.tree_nodes.len() > 0 {
         out.push_str("\n Directory rollup:\n")
@@ -115,23 +133,46 @@ pub fn render(report: btok_core.tree.Report) -> str {
             let idx = i + 1
             let pct = btok_core.tree.format_pct(f.tokens, report.total_tokens)
             let tag = if f.is_lockfile { " [lockfile]" } else { "" }
+            let over = if report.has_max_file_tokens && f.tokens > report.max_file_tokens { " [OVER]" } else { "" }
             out.push_str("   $idx. ")
             pad_right(mut out, f.path, 38)
             out.push_str("  ")
             pad_left(mut out, btok_core.tree.format_compact(f.tokens), 8)
-            out.push_str(" tok  (${pct})$tag\n")
+            out.push_str(" tok  (${pct})$tag$over\n")
         }
     }
 
+    if report.has_max_file_tokens && report.over_limit_files.len() > 0 {
+        out.push_str("\n Files exceeding max-file-tokens (${btok_core.tree.format_compact(report.max_file_tokens)}):\n")
+        for f in report.over_limit_files {
+            out.push_str("   ! ")
+            pad_right(mut out, f.path, 40)
+            out.push_str("  ")
+            pad_left(mut out, btok_core.tree.format_compact(f.tokens), 8)
+            out.push_str(" tok\n")
+        }
+    }
+
+    if report.has_budget || report.has_max_file_tokens {
+        out.push_str("\n")
+    }
     if report.has_budget {
         let used = btok_core.tree.format_compact(report.total_tokens)
         let cap = btok_core.tree.format_compact(report.budget)
         if report.budget_passed {
             let rem = btok_core.tree.format_compact(report.budget - report.total_tokens)
-            out.push_str("\n Budget check: $used / $cap PASS ($rem remaining)\n")
+            out.push_str(" Budget check: $used / $cap PASS ($rem remaining)\n")
         } else {
             let over = btok_core.tree.format_compact(report.total_tokens - report.budget)
-            out.push_str("\n Budget check: $used / $cap FAIL ($over over budget)\n")
+            out.push_str(" Budget check: $used / $cap FAIL ($over over budget)\n")
+        }
+    }
+    if report.has_max_file_tokens {
+        let cap = btok_core.tree.format_compact(report.max_file_tokens)
+        if report.max_file_passed {
+            out.push_str(" Max file check: <= $cap tok PASS\n")
+        } else {
+            out.push_str(" Max file check: <= $cap tok FAIL (${report.over_limit_files.len()} file(s) over limit)\n")
         }
     }
 

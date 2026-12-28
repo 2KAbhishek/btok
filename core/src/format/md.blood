@@ -8,16 +8,31 @@ fn escape_pipe(s: str) -> str {
 /// Render `report` as Markdown tables.
 pub fn render(report: btok_core.tree.Report) -> str {
     let out = std.bytes.Bytes.with_capacity(1024)
-    out.push_str("| Language | Files | Code | Comment | Blank | Tokens (${report.mode}) | %Ctx |\n")
-    out.push_str("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+    if report.has_price {
+        out.push_str("| Language | Files | Code | Comment | Blank | Tokens (${report.mode}) | %Ctx | $/read |\n")
+        out.push_str("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+    } else {
+        out.push_str("| Language | Files | Code | Comment | Blank | Tokens (${report.mode}) | %Ctx |\n")
+        out.push_str("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+    }
 
     for l in report.langs {
         let pct = btok_core.tree.format_pct(l.tokens, report.context_window)
-        out.push_str("| ${escape_pipe(l.name)} | ${l.files} | ${l.code} | ${l.comment} | ${l.blank} | ${l.tokens} | $pct |\n")
+        if report.has_price {
+            let cost = btok_core.models.format_cost(l.tokens, report.price_cents_per_1m)
+            out.push_str("| ${escape_pipe(l.name)} | ${l.files} | ${l.code} | ${l.comment} | ${l.blank} | ${l.tokens} | $pct | $cost |\n")
+        } else {
+            out.push_str("| ${escape_pipe(l.name)} | ${l.files} | ${l.code} | ${l.comment} | ${l.blank} | ${l.tokens} | $pct |\n")
+        }
     }
 
     let total_pct = btok_core.tree.format_pct(report.total_tokens, report.context_window)
-    out.push_str("| **Total** | **${report.total_files}** | **${report.total_code}** | **${report.total_comment}** | **${report.total_blank}** | **${report.total_tokens}** | **$total_pct** |\n")
+    if report.has_price {
+        let total_cost = btok_core.models.format_cost(report.total_tokens, report.price_cents_per_1m)
+        out.push_str("| **Total** | **${report.total_files}** | **${report.total_code}** | **${report.total_comment}** | **${report.total_blank}** | **${report.total_tokens}** | **$total_pct** | **$total_cost** |\n")
+    } else {
+        out.push_str("| **Total** | **${report.total_files}** | **${report.total_code}** | **${report.total_comment}** | **${report.total_blank}** | **${report.total_tokens}** | **$total_pct** |\n")
+    }
 
     if report.tree_nodes.len() > 0 {
         out.push_str("\n### Directory rollup\n\n")
@@ -37,14 +52,31 @@ pub fn render(report: btok_core.tree.Report) -> str {
             let f = report.top_files[i]
             let idx = i + 1
             let pct = btok_core.tree.format_pct(f.tokens, report.total_tokens)
-            let tag = if f.is_lockfile { "lockfile" } else { "" }
+            let tag = if f.is_lockfile {
+                "lockfile"
+            } else if report.has_max_file_tokens && f.tokens > report.max_file_tokens {
+                "over"
+            } else {
+                ""
+            }
             out.push_str("| $idx | `${escape_pipe(f.path)}` | ${f.tokens} | $pct | $tag |\n")
+        }
+    }
+
+    if report.has_max_file_tokens && report.over_limit_files.len() > 0 {
+        out.push_str("\n### Files exceeding `--max-file-tokens ${report.max_file_tokens}`\n\n")
+        for f in report.over_limit_files {
+            out.push_str("- `${escape_pipe(f.path)}` — ${f.tokens} tok\n")
         }
     }
 
     if report.has_budget {
         let status = if report.budget_passed { "PASS" } else { "FAIL" }
         out.push_str("\n**Budget check:** ${report.total_tokens} / ${report.budget} **$status**\n")
+    }
+    if report.has_max_file_tokens {
+        let status = if report.max_file_passed { "PASS" } else { "FAIL" }
+        out.push_str("\n**Max file check:** <= ${report.max_file_tokens} tok **$status**\n")
     }
 
     out.to_str() ?? ""
