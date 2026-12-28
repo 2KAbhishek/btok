@@ -102,3 +102,64 @@ pub fn collect_paths(opts: DiscoverOptions) -> Vec<str> needs { std.sys.Fs, std.
     }
     result
 }
+
+fn collect_matching_agents_in(root: str, mut out: Vec<str>, mut seen: Set<str>) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(root) ?? false) {
+        return
+    }
+    let fb = Vec.new<str>()
+    fb.push(root.clone())
+    let wopts = walk.Options.new(fb)
+    wopts.hidden = true
+    wopts.no_ignore = false
+    wopts.excludes.push(walk.Glob.parse("node_modules"))
+    wopts.excludes.push(walk.Glob.parse("target"))
+    wopts.excludes.push(walk.Glob.parse(".git"))
+    wopts.excludes.push(walk.Glob.parse("dist"))
+    wopts.excludes.push(walk.Glob.parse("build"))
+
+    let w = walk.Walk.new(wopts)
+    loop () {
+        let .Some(entry) = w.next() else { break }
+        if entry.kind is .File {
+            if btok_core.agents.classify(entry.path).is_some() {
+                if !seen.contains(entry.path) {
+                    seen.insert(entry.path.clone())
+                    out.push(entry.path)
+                }
+            }
+        }
+    }
+}
+
+/// Discover AI agent instruction/skill/rule files under `root` (auto-including
+/// `.cursor`, `.github`, `.opencode`, `.claude`). When `include_global` is true,
+/// also scans user configs under `$XDG_CONFIG_HOME/opencode`, `$HOME/.config/opencode`,
+/// and `$HOME/.claude`.
+pub fn collect_agent_paths(root: str, include_global: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out = Vec.new<str>()
+    let seen = Set.new<str>()
+    collect_matching_agents_in(root, mut out, mut seen)
+
+    // Ensure known dot-dirs under root are explicitly checked even if ignored.
+    for dd in btok_core.agents.known_dot_dirs() {
+        let sub = std.path.join(root, dd)
+        collect_matching_agents_in(sub, mut out, mut seen)
+    }
+
+    if include_global {
+        if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+            if xdg.len() > 0 {
+                collect_matching_agents_in(std.path.join(xdg, "opencode"), mut out, mut seen)
+            }
+        }
+        if std.sys.Env.var("HOME") is .Some(home) {
+            if home.len() > 0 {
+                collect_matching_agents_in(std.path.join(home, ".config/opencode"), mut out, mut seen)
+                collect_matching_agents_in(std.path.join(home, ".claude"), mut out, mut seen)
+            }
+        }
+    }
+
+    out
+}

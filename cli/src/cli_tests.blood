@@ -30,27 +30,33 @@ test "vocab loader enforces checksum unless overridden" {
     }
 }
 
-test "diff analyzer computes line deltas and impacted file tokens" {
+test "diff analyzer computes line deltas, impacted files, and budget-delta" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("src")?
         std.sys.Fs.write("src/app.blood", b"pub fn hi() -> u64 { 42 }\n")?
         let sample = "diff --git a/src/app.blood b/src/app.blood\n--- a/src/app.blood\n+++ b/src/app.blood\n@@ -1 +1 @@\n-pub fn hi() -> u64 { 1 }\n+pub fn hi() -> u64 { 42 }\n"
-        let rep = btok.diff.analyze_diff_text(sample, "HEAD", "~est")
+        let rep = btok.diff.analyze_diff_text_with_budget(sample, "HEAD", "~est", .Some(100))
         assert rep.files_changed == 1
         assert rep.added_lines == 1
         assert rep.removed_lines == 1
         assert rep.total_impacted_file_tokens > 0
+        assert rep.budget_delta_passed
         assert btok.diff.render(rep, .Md).contains("src/app.blood")
-        assert btok.diff.render(rep, .Toon).contains("files_changed: 1")
+        assert btok.diff.render(rep, .Toon).contains("budget_delta_passed: true")
+
+        let big = "diff --git a/src/app.blood b/src/app.blood\n--- a/src/app.blood\n+++ b/src/app.blood\n@@ -0,0 +1 @@\n+one two three four five six seven eight nine ten\n"
+        let fail_rep = btok.diff.analyze_diff_text_with_budget(big, "HEAD", "~est", .Some(2))
+        assert !fail_rep.budget_delta_passed
+        assert btok.diff.format_check_summary(fail_rep).contains("FAIL")
     }
 }
 
-test "cli exit codes and budget gate via Stdio.Capture" {
+test "cli exit codes, multi-gate checks, and --check mode" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo/src")?
         std.sys.Fs.write("/repo/src/main.blood", b"pub fn main() -> u8 {\n    0\n}\n")?
 
-        let code_pass = btok.run_with_args(["--budget", "10k", "--top", "1", "/repo"])
+        let code_pass = btok.run_with_args(["--budget", "10k", "--max-file-tokens", "1k", "--top", "1", "/repo"])
         assert code_pass == 0
         let out_pass = std.sys.Stdio.Capture.stdout_text()?
         assert out_pass.contains("PASS")
@@ -61,14 +67,64 @@ test "cli exit codes and budget gate via Stdio.Capture" {
         std.sys.Fs.make_dir_all("/repo/src")?
         std.sys.Fs.write("/repo/src/main.blood", b"pub fn main() -> u8 {\n    0\n}\n")?
 
-        let code_fail = btok.run_with_args(["--budget", "1", "--format", "toon", "/repo"])
+        let code_check_ok = btok.run_with_args(["--budget", "10k", "--check", "/repo"])
+        assert code_check_ok == 0
+        assert (std.sys.Stdio.Capture.stdout_text()?).len() == 0
+    }
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.write("/repo/src/main.blood", b"pub fn main() -> u8 {\n    0\n}\n")?
+
+        let code_fail = btok.run_with_args(["--budget", "1", "--max-file-tokens", "1", "--check", "/repo"])
         assert code_fail == 1
         let out_fail = std.sys.Stdio.Capture.stdout_text()?
-        assert out_fail.contains("budget_passed: false")
+        assert out_fail.contains("budget")
+        assert out_fail.contains("max-file-tokens")
     }
 
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Random.Fixed } {
         let code_err = btok.run_with_args(["--format", "xml"])
         assert code_err == 2
+    }
+}
+
+test "cli --list-models, --model presets, and override precedence" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Random.Fixed } {
+        let code = btok.run_with_args(["--list-models"])
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("claude-sonnet-5.6")
+        assert out.contains("2026-12")
+    }
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.Fs.write("/repo/a.blood", b"pub fn a() -> u64 { 1 }\n")?
+        let code = btok.run_with_args(["--model", "sonnet", "--context", "100k", "--price-per-1m", "5.00", "--json", "/repo"])
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"context_window\":100000")
+        assert out.contains("\"price_cents_per_1m\":500")
+    }
+}
+
+test "cli --agents discovers dot-dirs and reports prompt tax" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.cursor/rules")?
+        std.sys.Fs.make_dir_all("/repo/.github")?
+        std.sys.Fs.write("/repo/AGENTS.md", b"# Always rules\nKeep changes small.\n")?
+        std.sys.Fs.write("/repo/.github/copilot-instructions.md", b"Follow repo conventions.\n")?
+        std.sys.Fs.write("/repo/.cursor/rules/blood.mdc", b"No trailing semicolons.\n")?
+        std.sys.Fs.write("/repo/src.blood", b"pub fn x() -> u64 { 1 }\n")?
+
+        let code = btok.run_with_args(["--agents", "--model", "sonnet", "/repo"])
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("AGENTS.md")
+        assert out.contains("copilot-instructions.md")
+        assert out.contains("blood.mdc")
+        assert out.contains("100 turns")
+        assert !out.contains("src.blood")
     }
 }

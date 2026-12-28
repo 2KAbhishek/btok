@@ -1,5 +1,5 @@
 /// Git diff token-delta analysis shelling out to `git diff` via `std.sys.Process.run_status`.
-/// Reports both added/removed line token deltas and impacted total file tokens.
+/// Reports both added/removed line token deltas, impacted total file tokens, and `--budget-delta`.
 namespace btok.diff
 
 @derive(std.Json)
@@ -16,6 +16,9 @@ pub struct FileDelta {
 pub struct DiffReport {
     reference: str,
     mode: str,
+    has_budget_delta: bool,
+    budget_delta: u64,
+    budget_delta_passed: bool,
     files_changed: u64,
     added_lines: u64,
     removed_lines: u64,
@@ -39,11 +42,12 @@ pub fn run_git_diff(git_ref: str) -> str needs { std.sys.Process } fails { std.s
     out.stdout
 }
 
-/// Parse unified diff text into a `DiffReport`, reading impacted file totals from disk.
-pub fn analyze_diff_text(
+/// Parse unified diff text into a `DiffReport`, optionally evaluating `--budget-delta`.
+pub fn analyze_diff_text_with_budget(
     diff_text: str,
     reference: str,
     mode: str,
+    budget_delta: Option<u64>,
 ) -> DiffReport needs { std.sys.Fs } {
     let files = Vec.new<FileDelta>()
     let cur_path = ""
@@ -148,9 +152,16 @@ pub fn analyze_diff_text(
     }
 
     let net = total_add_tok.to_i64() - total_rem_tok.to_i64()
+    let has_bd = budget_delta.is_some()
+    let bd_val = budget_delta ?? 0
+    let bd_passed = if has_bd { net <= bd_val.to_i64() } else { true }
+
     DiffReport {
         reference: reference.clone(),
         mode: mode.clone(),
+        has_budget_delta: has_bd,
+        budget_delta: bd_val,
+        budget_delta_passed: bd_passed,
         files_changed: files.len(),
         added_lines: total_add_lines,
         removed_lines: total_rem_lines,
@@ -160,6 +171,24 @@ pub fn analyze_diff_text(
         total_impacted_file_tokens: total_file_tok,
         files: move files,
     }
+}
+
+/// Convenience wrapper without `--budget-delta`.
+pub fn analyze_diff_text(
+    diff_text: str,
+    reference: str,
+    mode: str,
+) -> DiffReport needs { std.sys.Fs } {
+    analyze_diff_text_with_budget(diff_text, reference, mode, .None)
+}
+
+/// Concise 1-line summary when `--diff --budget-delta --check` fails.
+pub fn format_check_summary(rep: DiffReport) -> str {
+    if rep.budget_delta_passed {
+        return ""
+    }
+    let sign = if rep.net_tokens >= 0 { "+" } else { "" }
+    "btok --diff FAIL: net delta $sign${rep.net_tokens} > budget-delta ${rep.budget_delta}\n"
 }
 
 /// Render a DiffReport in the chosen output format.
@@ -177,7 +206,11 @@ pub fn render(rep: DiffReport, fmt: btok_core.Format) -> str {
             for f in rep.files {
                 out.push_str("| `${f.path}` | +${f.added_lines}/-${f.removed_lines} | +${f.added_tokens}/-${f.removed_tokens} | ${f.file_tokens} |\n")
             }
-            out.push_str("| **Total (${rep.files_changed} files)** | **+${rep.added_lines}/-${rep.removed_lines}** | **+$sign${rep.net_tokens} net** | **${rep.total_impacted_file_tokens}** |\n")
+            out.push_str("| **Total (${rep.files_changed} files)** | **+${rep.added_lines}/-${rep.removed_lines}** | **$sign${rep.net_tokens} net** | **${rep.total_impacted_file_tokens}** |\n")
+            if rep.has_budget_delta {
+                let st = if rep.budget_delta_passed { "PASS" } else { "FAIL" }
+                out.push_str("\n**Budget delta check:** $sign${rep.net_tokens} / +${rep.budget_delta} **$st**\n")
+            }
             out.to_str() ?? ""
         },
         .Toon => {
@@ -190,6 +223,10 @@ pub fn render(rep: DiffReport, fmt: btok_core.Format) -> str {
             out.push_str("removed_tokens: ${rep.removed_tokens}\n")
             out.push_str("net_tokens: ${rep.net_tokens}\n")
             out.push_str("impacted_file_tokens: ${rep.total_impacted_file_tokens}\n")
+            if rep.has_budget_delta {
+                out.push_str("budget_delta: ${rep.budget_delta}\n")
+                out.push_str("budget_delta_passed: ${if rep.budget_delta_passed { "true" } else { "false" }}\n")
+            }
             out.push_str("files[${rep.files.len()}]{path,added_tokens,removed_tokens,file_tokens}:\n")
             for f in rep.files {
                 out.push_str("  ")
@@ -208,6 +245,10 @@ pub fn render(rep: DiffReport, fmt: btok_core.Format) -> str {
             }
             out.push_str("\n Net delta: $sign${rep.net_tokens} tok (+${rep.added_tokens} / -${rep.removed_tokens}) across ${rep.files_changed} file(s)\n")
             out.push_str(" Impacted full-file context: ${btok_core.tree.format_compact(rep.total_impacted_file_tokens)} tok\n")
+            if rep.has_budget_delta {
+                let st = if rep.budget_delta_passed { "PASS" } else { "FAIL" }
+                out.push_str(" Budget delta check: $sign${rep.net_tokens} / +${btok_core.tree.format_compact(rep.budget_delta)} $st\n")
+            }
             out.to_str() ?? ""
         },
     }

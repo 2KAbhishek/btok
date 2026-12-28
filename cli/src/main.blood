@@ -1,8 +1,8 @@
 /// `btok` CLI — context-aware `tokei` in pure Blood.
-/// Exit codes: 0 pass, 1 budget exceeded, 2 CLI/IO error.
+/// Exit codes: 0 pass, 1 guardrail failed, 2 CLI/IO error.
 namespace btok
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 @derive(cli.Command)
 pub struct Args {
@@ -16,8 +16,26 @@ pub struct Args {
     top: u64,
     @cli.Command(long: "budget", help: "Fail with exit code 1 if total tokens exceed N (e.g. 128k)", default: "")
     budget: str,
-    @cli.Command(long: "context", help: "Context window for %Ctx column (default 200k)", default: "200k")
+    @cli.Command(long: "max-file-tokens", help: "Fail with exit code 1 if any file exceeds N tokens (e.g. 8k)", default: "")
+    max_file_tokens: str,
+    @cli.Command(long: "budget-delta", help: "With --diff: fail with exit code 1 if net added tokens exceed N", default: "")
+    budget_delta: str,
+    @cli.Command(help: "Silent exit 0 on pass; 1-line failure summary on exit 1")
+    check: bool,
+    @cli.Command(help: "Alias for --check")
+    quiet: bool,
+    @cli.Command(long: "context", help: "Context window for %Ctx column (overrides --model default)", default: "")
     context: str,
+    @cli.Command(long: "model", help: "Model preset for context window & $/read cost (see --list-models)", default: "")
+    model: str,
+    @cli.Command(long: "list-models", help: "Print built-in model presets (as of 2026-12) and exit")
+    list_models: bool,
+    @cli.Command(long: "price-per-1m", help: "Override input USD price per 1M tokens (e.g. 2.50)", default: "")
+    price_per_1m: str,
+    @cli.Command(help: "Audit AI agent instruction files (prompt tax: always-loaded vs on-demand)")
+    agents: bool,
+    @cli.Command(long: "global", help: "With --agents: also scan ~/.config/opencode and ~/.claude")
+    include_global: bool,
     @cli.Command(help: "Only scan git-tracked files via .git/index")
     tracked: bool,
     @cli.Command(help: "Read newline-separated file paths from stdin")
@@ -75,12 +93,53 @@ fn write_stdout(s: str) -> bool needs { std.sys.Stdio } {
     }
 }
 
-/// Core CLI execution returning process exit status (0 pass, 1 budget exceeded, 2 error).
+fn resolve_model_and_context(args: Args) -> (u64, bool, u64, str) fails { std.Malformed } {
+    let ctx_win = btok_core.tree.DEFAULT_CONTEXT_WINDOW
+    let has_price = false
+    let price_cents: u64 = 0
+    let model_name = ""
+
+    if args.model.len() > 0 {
+        let .Some(preset) = btok_core.models.lookup(args.model) else {
+            fail std.Malformed { at: 1 }
+        }
+        ctx_win = preset.context_window
+        has_price = true
+        price_cents = preset.input_cents_per_1m
+        model_name = preset.id
+    }
+
+    if args.context.len() > 0 {
+        let .Some(c) = btok_core.tree.parse_token_count(args.context) else {
+            fail std.Malformed { at: 2 }
+        }
+        ctx_win = c
+    }
+
+    if args.price_per_1m.len() > 0 {
+        let .Some(p) = btok_core.models.parse_price_cents(args.price_per_1m) else {
+            fail std.Malformed { at: 3 }
+        }
+        has_price = true
+        price_cents = p
+    }
+
+    (ctx_win, has_price, price_cents, model_name)
+}
+
+/// Core CLI execution returning process exit status (0 pass, 1 gate failed, 2 error).
 pub fn run_with_args(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random } {
     let args = try {
         cli.parse_versioned<Args>("btok", VERSION, raw_args)?
     } catch {
         u => { return cli.report(u) },
+    }
+
+    let check_mode = args.check || args.quiet
+
+    if args.list_models {
+        if !write_stdout(btok_core.models.format_model_table()) { return 2 }
+        return 0
     }
 
     if args.completions.len() > 0 {
@@ -100,9 +159,19 @@ pub fn run_with_args(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, 
         return 2
     }
 
-    let .Some(ctx_win) = btok_core.tree.parse_token_count(args.context) else {
-        std.sys.Stdio.eprintln("btok: invalid --context value '${args.context}'")
-        return 2
+    let (ctx_win, has_price, price_cents, model_name) = try {
+        resolve_model_and_context(args)?
+    } catch {
+        std.Malformed { at } => {
+            if at == 1 {
+                std.sys.Stdio.eprintln("btok: unknown model '${args.model}' (run --list-models)")
+            } else if at == 2 {
+                std.sys.Stdio.eprintln("btok: invalid --context value '${args.context}'")
+            } else {
+                std.sys.Stdio.eprintln("btok: invalid --price-per-1m value '${args.price_per_1m}'")
+            }
+            return 2
+        },
     }
 
     let budget: Option<u64> = .None
@@ -114,6 +183,24 @@ pub fn run_with_args(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, 
         budget = .Some(b)
     }
 
+    let max_file_tokens: Option<u64> = .None
+    if args.max_file_tokens.len() > 0 {
+        let .Some(m) = btok_core.tree.parse_token_count(args.max_file_tokens) else {
+            std.sys.Stdio.eprintln("btok: invalid --max-file-tokens value '${args.max_file_tokens}'")
+            return 2
+        }
+        max_file_tokens = .Some(m)
+    }
+
+    let budget_delta: Option<u64> = .None
+    if args.budget_delta.len() > 0 {
+        let .Some(d) = btok_core.tree.parse_token_count(args.budget_delta) else {
+            std.sys.Stdio.eprintln("btok: invalid --budget-delta value '${args.budget_delta}'")
+            return 2
+        }
+        budget_delta = .Some(d)
+    }
+
     if args.diff {
         let dtext = try {
             btok.diff.run_git_diff(args.git_ref)?
@@ -123,10 +210,17 @@ pub fn run_with_args(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, 
                 return 2
             },
         }
-        let drep = btok.diff.analyze_diff_text(dtext, args.git_ref, "~est")
+        let drep = btok.diff.analyze_diff_text_with_budget(dtext, args.git_ref, "~est", budget_delta)
+        if check_mode {
+            if !drep.budget_delta_passed {
+                if !write_stdout(btok.diff.format_check_summary(drep)) { return 2 }
+                return 1
+            }
+            return 0
+        }
         let rendered = btok.diff.render(drep, fmt)
         if !write_stdout(rendered) { return 2 }
-        return 0
+        return if !drep.budget_delta_passed { 1 } else { 0 }
     }
 
     let sip_key = std.crypto.SipKey.random() catch {
@@ -162,25 +256,30 @@ pub fn run_with_args(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, 
         maybe_vocab = .Some(move v)
     }
 
-    let dopts = btok.discover.DiscoverOptions {
-        paths: args.paths,
-        tracked: args.tracked,
-        from_stdin: args.stdin,
-        hidden: args.hidden,
-        no_ignore: args.no_ignore,
-        follow_symlinks: args.follow_symlinks,
-    }
-    let files = try {
-        btok.discover.collect_paths(dopts)?
-    } catch {
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("btok: failed to discover files at '$path'")
-            return 2
-        },
-        _ => {
-            std.sys.Stdio.eprintln("btok: failed to read git index")
-            return 2
-        },
+    let files = if args.agents {
+        let root = if args.paths.len() > 0 { args.paths[0].clone() } else { "." }
+        btok.discover.collect_agent_paths(root, args.include_global)
+    } else {
+        let dopts = btok.discover.DiscoverOptions {
+            paths: args.paths,
+            tracked: args.tracked,
+            from_stdin: args.stdin,
+            hidden: args.hidden,
+            no_ignore: args.no_ignore,
+            follow_symlinks: args.follow_symlinks,
+        }
+        try {
+            btok.discover.collect_paths(dopts)?
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("btok: failed to discover files at '$path'")
+                return 2
+            },
+            _ => {
+                std.sys.Stdio.eprintln("btok: failed to read git index")
+                return 2
+            },
+        }
     }
 
     let records = Vec.with_capacity<btok_core.tree.FileRecord>(files.len())
@@ -200,14 +299,40 @@ pub fn run_with_args(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, 
         mode: mode,
         context_window: ctx_win,
         budget: budget,
+        max_file_tokens: max_file_tokens,
+        has_price: has_price,
+        price_cents_per_1m: price_cents,
+        model_name: model_name,
         top_n: args.top,
         show_tree: args.tree,
     }
+
+    if args.agents {
+        let arep = btok_core.agents.build_report(records, ropts)
+        if check_mode {
+            if !arep.all_gates_passed {
+                if !write_stdout(btok_core.agents.format_check_summary(arep)) { return 2 }
+                return 1
+            }
+            return 0
+        }
+        let rendered = btok_core.agents.render(arep, fmt)
+        if !write_stdout(rendered) { return 2 }
+        return if !arep.all_gates_passed { 1 } else { 0 }
+    }
+
     let report = btok_core.tree.build_report(records, ropts, sip_key)
+    if check_mode {
+        if !report.all_gates_passed {
+            if !write_stdout(btok_core.tree.format_check_summary(report)) { return 2 }
+            return 1
+        }
+        return 0
+    }
     let rendered = btok_core.format_report(report, fmt)
     if !write_stdout(rendered) { return 2 }
 
-    if !report.budget_passed { 1 } else { 0 }
+    if !report.all_gates_passed { 1 } else { 0 }
 }
 
 pub fn main() -> u8 {
