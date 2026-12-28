@@ -1,0 +1,99 @@
+/// Headless tests for `btok.tui` using `pkg/tui`'s `TestApp`.
+namespace btok.tui_tests
+
+fn sample_records() -> Vec<btok_core.tree.FileRecord> {
+    [
+        btok_core.tree.FileRecord {
+            path: "src/main.blood", lang: "Blood", code: 40, comment: 5, blank: 5, total: 50, tokens: 600, is_lockfile: false,
+        },
+        btok_core.tree.FileRecord {
+            path: "src/big.blood", lang: "Blood", code: 10, comment: 0, blank: 0, total: 10, tokens: 2000, is_lockfile: false,
+        },
+        btok_core.tree.FileRecord {
+            path: "Cargo.lock", lang: "Lockfile", code: 100, comment: 0, blank: 0, total: 100, tokens: 300, is_lockfile: true,
+        },
+    ]
+}
+
+fn make_state() -> btok.tui.ExplorerState {
+    btok.tui.ExplorerState {
+        records: sample_records(),
+        current_dir: ".",
+        cursor: 0,
+        sort_mode: .Tokens,
+        filtering: false,
+        filter: "",
+        context_window: 200000,
+        budget: .None,
+        max_file_tokens: .Some(1000),
+        has_price: true,
+        price_cents_per_1m: 200,
+        model_name: "sonnet",
+        title: "btok",
+        status_msg: "",
+        pending_open_path: "",
+        quit_requested: false,
+    }
+}
+
+fn key_ev(code: u32) -> terminal.Event {
+    terminal.Event.Key { code: code, mods: 0, kind: terminal.KEY_PRESS }
+}
+
+test "tui renders bars, lockfile, OVER tag, and supports drill-down" {
+    let st = make_state()
+    let app = tui.TestApp.new<u32>(100, 24)
+    let _ = app.draw { mut v => btok.tui.draw(mut st, mut v) }
+    assert app.contains("src/")
+    assert app.contains("[OVER]")
+    assert app.contains("[lockfile]")
+
+    // Enter src/ directory.
+    let a1 = btok.tui.handle_event(mut st, key_ev(terminal.KEY_ENTER), b"")
+    assert a1 is .Redraw
+    assert st.current_dir == "src"
+    let _ = app.draw { mut v => btok.tui.draw(mut st, mut v) }
+    assert app.contains("big.blood")
+    assert app.contains("main.blood")
+
+    // Go back up with 'h'.
+    let _ = btok.tui.handle_event(mut st, key_ev(104), b"")
+    assert st.current_dir == "."
+}
+
+test "tui supports sort toggle, filter mode, and editor open request" {
+    let st = make_state()
+    // Sort by code desc -> Cargo.lock (100 code) moves to top.
+    let _ = btok.tui.handle_event(mut st, key_ev(99), b"")
+    let rows_code = btok.tui.visible_rows(st)
+    assert rows_code[0].name == "Cargo.lock"
+
+    // Filter to "main" after drilling into src/.
+    let _ = btok.tui.handle_event(mut st, key_ev(116), b"") // sort tokens -> src/ first
+    let _ = btok.tui.handle_event(mut st, key_ev(terminal.KEY_ENTER), b"")
+    let _ = btok.tui.handle_event(mut st, key_ev(47), b"") // '/'
+    let _ = btok.tui.handle_event(mut st, key_ev(109), b"") // 'm'
+    let _ = btok.tui.handle_event(mut st, key_ev(97), b"")  // 'a'
+    let _ = btok.tui.handle_event(mut st, key_ev(105), b"") // 'i'
+    let _ = btok.tui.handle_event(mut st, key_ev(110), b"") // 'n'
+    let _ = btok.tui.handle_event(mut st, key_ev(terminal.KEY_ENTER), b"")
+    let filtered = btok.tui.visible_rows(st)
+    assert filtered.len() == 1
+    assert filtered[0].name == "main.blood"
+
+    // Press 'e' -> queues file for $EDITOR and quits loop.
+    let act = btok.tui.handle_event(mut st, key_ev(101), b"")
+    assert act is .Quit
+    assert st.pending_open_path == "src/main.blood"
+}
+
+test "tui non-tty returns exit code 2" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Random.Fixed } {
+        std.sys.Stdio.Capture.set_tty(false)
+        let rc = match btok.run_dispatch(["--tui"]) {
+            .Exit { code } => code,
+            .LaunchTui { .. } => 0,
+        }
+        assert rc == 2
+    }
+}

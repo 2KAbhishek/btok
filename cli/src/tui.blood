@@ -1,0 +1,504 @@
+/// Interactive `ncdu`-style terminal explorer for `btok` (`--tui`), powered by `pkg/tui`.
+namespace btok.tui
+
+@derive(Copy, Eq)
+pub enum SortMode {
+    Tokens,
+    Code,
+    Name,
+}
+
+pub struct RowItem {
+    name: str,
+    full_path: str,
+    is_dir: bool,
+    files: u64,
+    code: u64,
+    tokens: u64,
+    is_lockfile: bool,
+    over_limit: bool,
+}
+
+pub struct ExplorerState {
+    records: Vec<btok_core.tree.FileRecord>,
+    current_dir: str,
+    cursor: u64,
+    sort_mode: SortMode,
+    filtering: bool,
+    filter: str,
+    context_window: u64,
+    budget: Option<u64>,
+    max_file_tokens: Option<u64>,
+    has_price: bool,
+    price_cents_per_1m: u64,
+    model_name: str,
+    title: str,
+    status_msg: str,
+    pending_open_path: str,
+    quit_requested: bool,
+}
+
+fn norm_rel(path: str) -> str {
+    let p = path.clone()
+    while p.starts_with("./") {
+        let out = std.bytes.Bytes.with_capacity(p.len())
+        for i in 2..p.len() {
+            out.push_byte(p.byte(i))
+        }
+        p = out.to_str() ?? ""
+    }
+    while p.starts_with("/") {
+        let out = std.bytes.Bytes.with_capacity(p.len())
+        for i in 1..p.len() {
+            out.push_byte(p.byte(i))
+        }
+        p = out.to_str() ?? ""
+    }
+    p
+}
+
+fn parent_dir(dir: str) -> str {
+    if dir == "." || dir.len() == 0 {
+        return "."
+    }
+    let last: u64 = 0
+    let found = false
+    for i in 0..dir.len() {
+        if dir.byte(i) == 47 {
+            last = i
+            found = true
+        }
+    }
+    if !found || last == 0 {
+        return "."
+    }
+    let out = std.bytes.Bytes.with_capacity(last)
+    for i in 0..last {
+        out.push_byte(dir.byte(i))
+    }
+    out.to_str() ?? "."
+}
+
+fn first_segment(rel: str) -> (str, bool) {
+    for i in 0..rel.len() {
+        if rel.byte(i) == 47 {
+            let out = std.bytes.Bytes.with_capacity(i)
+            for j in 0..i {
+                out.push_byte(rel.byte(j))
+            }
+            return (out.to_str() ?? "", true)
+        }
+    }
+    (rel.clone(), false)
+}
+
+fn strip_prefix_dir(rel: str, dir: str) -> Option<str> {
+    if dir == "." || dir.len() == 0 {
+        return .Some(rel.clone())
+    }
+    let prefix = "$dir/"
+    if !rel.starts_with(prefix) {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(rel.len())
+    for i in prefix.len()..rel.len() {
+        out.push_byte(rel.byte(i))
+    }
+    .Some(out.to_str() ?? "")
+}
+
+/// Compute immediate child rows (directories + files) under `s.current_dir`,
+/// filtered by `s.filter` and sorted by `s.sort_mode`.
+pub fn visible_rows(s: ExplorerState) -> Vec<RowItem> {
+    let dir_map = Map.new<str, RowItem>()
+    let rows = Vec.new<RowItem>()
+    let q = btok_core.lang.lower_ascii(s.filter.trim())
+    let has_max = s.max_file_tokens.is_some()
+    let max_val = s.max_file_tokens ?? 0
+
+    for rec in s.records {
+        let rel = norm_rel(rec.path)
+        let .Some(rest) = strip_prefix_dir(rel, s.current_dir) else { continue }
+        if rest.len() == 0 { continue }
+
+        let (seg, is_dir) = first_segment(rest)
+        if seg.len() == 0 { continue }
+        let full = if s.current_dir == "." { seg.clone() } else { "${s.current_dir}/$seg" }
+        let rec_over = has_max && rec.tokens > max_val
+
+        if is_dir {
+            if dir_map.get_cloned(seg) is .Some(prev) {
+                dir_map.insert(seg, RowItem {
+                    name: prev.name,
+                    full_path: prev.full_path,
+                    is_dir: true,
+                    files: prev.files + 1,
+                    code: prev.code + rec.code,
+                    tokens: prev.tokens + rec.tokens,
+                    is_lockfile: false,
+                    over_limit: prev.over_limit || rec_over,
+                })
+            } else {
+                dir_map.insert(seg.clone(), RowItem {
+                    name: seg,
+                    full_path: full,
+                    is_dir: true,
+                    files: 1,
+                    code: rec.code,
+                    tokens: rec.tokens,
+                    is_lockfile: false,
+                    over_limit: rec_over,
+                })
+            }
+        } else {
+            if q.len() > 0 && !btok_core.lang.lower_ascii(seg).contains(q) {
+                continue
+            }
+            rows.push(RowItem {
+                name: seg,
+                full_path: full,
+                is_dir: false,
+                files: 1,
+                code: rec.code,
+                tokens: rec.tokens,
+                is_lockfile: rec.is_lockfile,
+                over_limit: rec_over,
+            })
+        }
+    }
+
+    for k in dir_map.keys_view() {
+        if dir_map.get_cloned(k) is .Some(item) {
+            if q.len() > 0 && !btok_core.lang.lower_ascii(item.name).contains(q) {
+                continue
+            }
+            rows.push(move item)
+        }
+    }
+
+    let mode = s.sort_mode
+    rows.sort_by { a, b =>
+        match mode {
+            .Tokens => {
+                if a.tokens > b.tokens { .Less }
+                else if a.tokens < b.tokens { .Greater }
+                else if a.name < b.name { .Less }
+                else if a.name > b.name { .Greater }
+                else { .Equal }
+            },
+            .Code => {
+                if a.code > b.code { .Less }
+                else if a.code < b.code { .Greater }
+                else if a.name < b.name { .Less }
+                else if a.name > b.name { .Greater }
+                else { .Equal }
+            },
+            .Name => {
+                if a.name < b.name { .Less }
+                else if a.name > b.name { .Greater }
+                else { .Equal }
+            },
+        }
+    }
+
+    rows
+}
+
+fn bar_str(tokens: u64, total: u64, width: u64) -> str {
+    let filled = if total == 0 {
+        0
+    } else {
+        let f = (tokens * width + (total / 2)) / total
+        if f > width { width } else { f }
+    }
+    let out = std.bytes.Bytes.with_capacity(width * 3)
+    for i in 0..width {
+        if i < filled {
+            out.push_str("█")
+        } else {
+            out.push_str("░")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn sort_label(mode: SortMode) -> str {
+    match mode {
+        .Tokens => "tokens",
+        .Code => "code",
+        .Name => "name",
+    }
+}
+
+fn pop_last_byte(s: str) -> str {
+    if s.len() == 0 {
+        return ""
+    }
+    let end = s.floor_char_boundary(s.len() - 1)
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        out.push_byte(s.byte(i))
+    }
+    out.to_str() ?? ""
+}
+
+fn pad_r(s: str, w: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(w + s.len())
+    out.push_str(s)
+    if s.len() < w {
+        for _ in 0..(w - s.len()) {
+            out.push_byte(32)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+fn pad_l(s: str, w: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(w + s.len())
+    if s.len() < w {
+        for _ in 0..(w - s.len()) {
+            out.push_byte(32)
+        }
+    }
+    out.push_str(s)
+    out.to_str() ?? s.clone()
+}
+
+/// Handle keyboard events for the interactive explorer.
+pub fn handle_event(mut s: ExplorerState, ev: terminal.Event, _raw: [u8]) -> tui.Action {
+    let terminal.Event.Key { code, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE {
+        return .None
+    }
+
+    if s.filtering {
+        if code == terminal.KEY_ESCAPE {
+            s.filtering = false
+            s.filter = ""
+            s.cursor = 0
+            return .Redraw
+        }
+        if code == terminal.KEY_ENTER {
+            s.filtering = false
+            s.cursor = 0
+            return .Redraw
+        }
+        if code == terminal.KEY_BACKSPACE {
+            s.filter = pop_last_byte(s.filter)
+            s.cursor = 0
+            return .Redraw
+        }
+        if code >= 32 && code < 127 {
+            let b = std.bytes.Bytes.with_capacity(s.filter.len() + 1)
+            b.push_str(s.filter)
+            b.push_byte(code.to_u8())
+            s.filter = b.to_str() ?? s.filter
+            s.cursor = 0
+            return .Redraw
+        }
+        return .None
+    }
+
+    let rows = visible_rows(s)
+    let count = rows.len()
+    if s.cursor >= count && count > 0 {
+        s.cursor = count - 1
+    }
+
+    if code == 113 || code == terminal.KEY_ESCAPE {
+        // 'q' or Esc
+        s.quit_requested = true
+        return .Quit
+    }
+    if code == 106 || code == terminal.KEY_DOWN {
+        // 'j' or Down
+        if count > 0 && s.cursor + 1 < count {
+            s.cursor += 1
+        }
+        return .Redraw
+    }
+    if code == 107 || code == terminal.KEY_UP {
+        // 'k' or Up
+        if s.cursor > 0 {
+            s.cursor -= 1
+        }
+        return .Redraw
+    }
+    if code == 108 || code == terminal.KEY_RIGHT || code == terminal.KEY_ENTER {
+        // 'l', Right, or Enter
+        if count > 0 {
+            let item = rows[s.cursor]
+            if item.is_dir {
+                s.current_dir = item.full_path.clone()
+                s.cursor = 0
+                s.status_msg = ""
+            } else {
+                s.status_msg = "${item.full_path}: ${btok_core.tree.format_compact(item.tokens)} tok, ${item.code} code"
+            }
+        }
+        return .Redraw
+    }
+    if code == 104 || code == terminal.KEY_LEFT || code == terminal.KEY_BACKSPACE {
+        // 'h', Left, or Backspace
+        s.current_dir = parent_dir(s.current_dir)
+        s.cursor = 0
+        s.status_msg = ""
+        return .Redraw
+    }
+    if code == 116 {
+        // 't' — sort by tokens
+        s.sort_mode = .Tokens
+        s.cursor = 0
+        return .Redraw
+    }
+    if code == 99 {
+        // 'c' — sort by code lines
+        s.sort_mode = .Code
+        s.cursor = 0
+        return .Redraw
+    }
+    if code == 110 {
+        // 'n' — sort by name
+        s.sort_mode = .Name
+        s.cursor = 0
+        return .Redraw
+    }
+    if code == 47 {
+        // '/' — start filter
+        s.filtering = true
+        return .Redraw
+    }
+    if code == 101 {
+        // 'e' — open selected file in $EDITOR
+        if count > 0 {
+            let item = rows[s.cursor]
+            if !item.is_dir {
+                s.pending_open_path = item.full_path.clone()
+                return .Quit
+            } else {
+                s.status_msg = "Select a file (not a directory) to open in $$EDITOR"
+            }
+        }
+        return .Redraw
+    }
+    .None
+}
+
+/// Render the interactive token explorer frame into `v`.
+pub fn draw(mut s: ExplorerState, mut v: tui.View<u32>) {
+    let rows = visible_rows(s)
+    let dir_total: u64 = 0
+    for r in rows {
+        dir_total += r.tokens
+    }
+    if s.cursor >= rows.len() && rows.len() > 0 {
+        s.cursor = rows.len() - 1
+    }
+
+    let accent = tui.Color.rgb(248, 81, 73)
+    let ok_col = tui.Color.rgb(63, 185, 80)
+    let muted = tui.Color.rgb(139, 148, 158)
+    let hi_bg = tui.Color.rgb(33, 38, 45)
+    let text_col = tui.Color.rgb(230, 237, 243)
+
+    let cost_note = if s.has_price {
+        " · ${btok_core.models.format_cost(dir_total, s.price_cents_per_1m)}/read"
+    } else {
+        ""
+    }
+    let header = " ${s.title}  |  ${s.current_dir}/  |  ${btok_core.tree.format_compact(dir_total)} tok (${btok_core.tree.format_pct(dir_total, s.context_window)})$cost_note  |  sort:${sort_label(s.sort_mode)}"
+
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        v.text(header, tui.TextOptions { foreground: text_col, bold: true })
+        v.divider()
+
+        if rows.len() == 0 {
+            v.text("  (no matching entries)", tui.TextOptions { foreground: muted })
+        } else {
+            let max_show = if rows.len() < 24 { rows.len() } else { 24 }
+            let start = if s.cursor >= max_show { s.cursor + 1 - max_show } else { 0 }
+            let end = if start + max_show < rows.len() { start + max_show } else { rows.len() }
+
+            for idx in start..end {
+                let item = rows[idx]
+                let selected = idx == s.cursor
+                let marker = if selected { "> " } else { "  " }
+                let display_name = if item.is_dir { "${item.name}/" } else { item.name }
+                let tag = if item.over_limit {
+                    " [OVER]"
+                } else if item.is_lockfile {
+                    " [lockfile]"
+                } else {
+                    ""
+                }
+                let bar = bar_str(item.tokens, dir_total, 12)
+                let pct = btok_core.tree.format_pct(item.tokens, dir_total)
+                let line = "$marker${pad_r(display_name, 30)}  $bar  ${pad_l(btok_core.tree.format_compact(item.tokens), 7)} tok  ${pad_l(pct, 6)}  ${pad_l("${item.code}", 6)} loc$tag"
+
+                let fg = if item.over_limit {
+                    accent
+                } else if item.is_dir {
+                    ok_col
+                } else {
+                    text_col
+                }
+                let bg = if selected { hi_bg } else { tui.Color.default() }
+                v.text_untrusted(line, tui.TextOptions { foreground: fg, background: bg, bold: selected })
+            }
+        }
+
+        v.spacer(.Fill, .Fill)
+        v.divider()
+        if s.filtering {
+            v.text(" /${s.filter}_  (Enter keep · Esc clear)", tui.TextOptions { foreground: text_col })
+        } else if s.status_msg.len() > 0 {
+            v.text(" ${s.status_msg}", tui.TextOptions { foreground: muted })
+        } else {
+            v.text(" j/k move · enter/l open · h/bs up · t/c/n sort · / filter · e edit · q quit", tui.TextOptions { foreground: muted })
+        }
+    }
+}
+
+fn on_msg(mut _s: ExplorerState, move _msg: u32) -> tui.Action {
+    .None
+}
+
+/// Launch the interactive TUI explorer on an active TTY.
+/// Returns exit code 2 when stdin or stdout is not a TTY.
+pub fn launch(mut state: ExplorerState) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.eprintln("btok: --tui requires an interactive terminal (TTY)")
+        return 2
+    }
+
+    let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
+    let cfg = tui.RunConfig { alt_screen: true, mouse: true, kitty: true, probes: false, title: state.title.clone() }
+    let rt = tui.Runtime.new<u32>(80, 24, .Dark, caps, cfg)
+    let wch = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wch)
+    let rx_ch = std.sync.Channel.new<u32>(8)
+    defer std.sync.Channel.release(move rx_ch)
+
+    let _rc = tui.run(mut rt, mut state, cfg, wch, rx_ch, draw, on_msg, handle_event)
+
+    if state.pending_open_path.len() > 0 {
+        if std.sys.Env.var("EDITOR") is .Some(ed) {
+            if ed.len() > 0 {
+                let cmd = std.sys.command(ed)
+                std.sys.arg(mut cmd, state.pending_open_path)
+                let _ = std.sys.Process.run_status(cmd) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("btok: failed to launch editor at '${e.path}'")
+                        std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "" }
+                    },
+                }
+            } else {
+                std.sys.Stdio.eprintln("btok: $$EDITOR is empty; cannot open '${state.pending_open_path}'")
+            }
+        } else {
+            std.sys.Stdio.eprintln("btok: $$EDITOR is not set; cannot open '${state.pending_open_path}'")
+        }
+    }
+
+    0
+}

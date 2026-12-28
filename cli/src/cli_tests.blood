@@ -51,12 +51,19 @@ test "diff analyzer computes line deltas, impacted files, and budget-delta" {
     }
 }
 
+fn run_args(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random } {
+    match btok.run_dispatch(raw_args) {
+        .Exit { code } => code,
+        .LaunchTui { .. } => 0,
+    }
+}
+
 test "cli exit codes, multi-gate checks, and --check mode" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo/src")?
         std.sys.Fs.write("/repo/src/main.blood", b"pub fn main() -> u8 {\n    0\n}\n")?
 
-        let code_pass = btok.run_with_args(["--budget", "10k", "--max-file-tokens", "1k", "--top", "1", "/repo"])
+        let code_pass = run_args(["--budget", "10k", "--max-file-tokens", "1k", "--top", "1", "/repo"])
         assert code_pass == 0
         let out_pass = std.sys.Stdio.Capture.stdout_text()?
         assert out_pass.contains("PASS")
@@ -67,7 +74,7 @@ test "cli exit codes, multi-gate checks, and --check mode" {
         std.sys.Fs.make_dir_all("/repo/src")?
         std.sys.Fs.write("/repo/src/main.blood", b"pub fn main() -> u8 {\n    0\n}\n")?
 
-        let code_check_ok = btok.run_with_args(["--budget", "10k", "--check", "/repo"])
+        let code_check_ok = run_args(["--budget", "10k", "--check", "/repo"])
         assert code_check_ok == 0
         assert (std.sys.Stdio.Capture.stdout_text()?).len() == 0
     }
@@ -76,7 +83,7 @@ test "cli exit codes, multi-gate checks, and --check mode" {
         std.sys.Fs.make_dir_all("/repo/src")?
         std.sys.Fs.write("/repo/src/main.blood", b"pub fn main() -> u8 {\n    0\n}\n")?
 
-        let code_fail = btok.run_with_args(["--budget", "1", "--max-file-tokens", "1", "--check", "/repo"])
+        let code_fail = run_args(["--budget", "1", "--max-file-tokens", "1", "--check", "/repo"])
         assert code_fail == 1
         let out_fail = std.sys.Stdio.Capture.stdout_text()?
         assert out_fail.contains("budget")
@@ -84,14 +91,14 @@ test "cli exit codes, multi-gate checks, and --check mode" {
     }
 
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Random.Fixed } {
-        let code_err = btok.run_with_args(["--format", "xml"])
+        let code_err = run_args(["--format", "xml"])
         assert code_err == 2
     }
 }
 
 test "cli --list-models, --model presets, and override precedence" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Random.Fixed } {
-        let code = btok.run_with_args(["--list-models"])
+        let code = run_args(["--list-models"])
         assert code == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("claude-sonnet-5.6")
@@ -101,7 +108,7 @@ test "cli --list-models, --model presets, and override precedence" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo")?
         std.sys.Fs.write("/repo/a.blood", b"pub fn a() -> u64 { 1 }\n")?
-        let code = btok.run_with_args(["--model", "sonnet", "--context", "100k", "--price-per-1m", "5.00", "--json", "/repo"])
+        let code = run_args(["--model", "sonnet", "--context", "100k", "--price-per-1m", "5.00", "--json", "/repo"])
         assert code == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("\"context_window\":100000")
@@ -118,7 +125,7 @@ test "cli --agents discovers dot-dirs and reports prompt tax" {
         std.sys.Fs.write("/repo/.cursor/rules/blood.mdc", b"No trailing semicolons.\n")?
         std.sys.Fs.write("/repo/src.blood", b"pub fn x() -> u64 { 1 }\n")?
 
-        let code = btok.run_with_args(["--agents", "--model", "sonnet", "/repo"])
+        let code = run_args(["--agents", "--model", "sonnet", "/repo"])
         assert code == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("AGENTS.md")

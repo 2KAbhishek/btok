@@ -36,6 +36,8 @@ pub struct Args {
     agents: bool,
     @cli.Command(long: "global", help: "With --agents: also scan ~/.config/opencode and ~/.claude")
     include_global: bool,
+    @cli.Command(help: "Launch interactive ncdu-style token explorer (requires TTY)")
+    tui: bool,
     @cli.Command(help: "Only scan git-tracked files via .git/index")
     tracked: bool,
     @cli.Command(help: "Read newline-separated file paths from stdin")
@@ -127,36 +129,41 @@ fn resolve_model_and_context(args: Args) -> (u64, bool, u64, str) fails { std.Ma
     (ctx_win, has_price, price_cents, model_name)
 }
 
-/// Core CLI execution returning process exit status (0 pass, 1 gate failed, 2 error).
-pub fn run_with_args(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random } {
+pub enum Dispatch {
+    Exit { code: u8 },
+    LaunchTui { state: btok.tui.ExplorerState },
+}
+
+/// Dispatch CLI args without requiring extern terminal/Libc services.
+pub fn run_dispatch(raw_args: Vec<str>) -> Dispatch needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random } {
     let args = try {
         cli.parse_versioned<Args>("btok", VERSION, raw_args)?
     } catch {
-        u => { return cli.report(u) },
+        u => { return .Exit { code: cli.report(u) } },
     }
 
     let check_mode = args.check || args.quiet
 
     if args.list_models {
-        if !write_stdout(btok_core.models.format_model_table()) { return 2 }
-        return 0
+        if !write_stdout(btok_core.models.format_model_table()) { return .Exit { code: 2 } }
+        return .Exit { code: 0 }
     }
 
     if args.completions.len() > 0 {
         let .Some(sh) = parse_shell(args.completions) else {
             std.sys.Stdio.eprintln("btok: unknown shell '${args.completions}' (expected bash, zsh, or fish)")
-            return 2
+            return .Exit { code: 2 }
         }
         let spec = cli.root("btok", "Context-aware tokei in pure Blood")
         Args.spec(mut spec, cli.ROOT_CMD)
         let script = cli.complete(spec, sh)
-        if !write_stdout(script) { return 2 }
-        return 0
+        if !write_stdout(script) { return .Exit { code: 2 } }
+        return .Exit { code: 0 }
     }
 
     let .Some(fmt) = parse_format(args.format, args.json) else {
         std.sys.Stdio.eprintln("btok: unknown format '${args.format}' (expected table, json, md, or toon)")
-        return 2
+        return .Exit { code: 2 }
     }
 
     let (ctx_win, has_price, price_cents, model_name) = try {
@@ -170,7 +177,7 @@ pub fn run_with_args(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, 
             } else {
                 std.sys.Stdio.eprintln("btok: invalid --price-per-1m value '${args.price_per_1m}'")
             }
-            return 2
+            return .Exit { code: 2 }
         },
     }
 
@@ -178,7 +185,7 @@ pub fn run_with_args(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, 
     if args.budget.len() > 0 {
         let .Some(b) = btok_core.tree.parse_token_count(args.budget) else {
             std.sys.Stdio.eprintln("btok: invalid --budget value '${args.budget}'")
-            return 2
+            return .Exit { code: 2 }
         }
         budget = .Some(b)
     }
@@ -187,7 +194,7 @@ pub fn run_with_args(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, 
     if args.max_file_tokens.len() > 0 {
         let .Some(m) = btok_core.tree.parse_token_count(args.max_file_tokens) else {
             std.sys.Stdio.eprintln("btok: invalid --max-file-tokens value '${args.max_file_tokens}'")
-            return 2
+            return .Exit { code: 2 }
         }
         max_file_tokens = .Some(m)
     }
@@ -196,9 +203,16 @@ pub fn run_with_args(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, 
     if args.budget_delta.len() > 0 {
         let .Some(d) = btok_core.tree.parse_token_count(args.budget_delta) else {
             std.sys.Stdio.eprintln("btok: invalid --budget-delta value '${args.budget_delta}'")
-            return 2
+            return .Exit { code: 2 }
         }
         budget_delta = .Some(d)
+    }
+
+    if args.tui {
+        if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+            std.sys.Stdio.eprintln("btok: --tui requires an interactive terminal (TTY)")
+            return .Exit { code: 2 }
+        }
     }
 
     if args.diff {
@@ -207,20 +221,20 @@ pub fn run_with_args(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, 
         } catch {
             e => {
                 std.sys.Stdio.eprintln("btok: git diff failed at '${e.path}'")
-                return 2
+                return .Exit { code: 2 }
             },
         }
         let drep = btok.diff.analyze_diff_text_with_budget(dtext, args.git_ref, "~est", budget_delta)
         if check_mode {
             if !drep.budget_delta_passed {
-                if !write_stdout(btok.diff.format_check_summary(drep)) { return 2 }
-                return 1
+                if !write_stdout(btok.diff.format_check_summary(drep)) { return .Exit { code: 2 } }
+                return .Exit { code: 1 }
             }
-            return 0
+            return .Exit { code: 0 }
         }
         let rendered = btok.diff.render(drep, fmt)
-        if !write_stdout(rendered) { return 2 }
-        return if !drep.budget_delta_passed { 1 } else { 0 }
+        if !write_stdout(rendered) { return .Exit { code: 2 } }
+        return .Exit { code: if !drep.budget_delta_passed { 1 } else { 0 } }
     }
 
     let sip_key = std.crypto.SipKey.random() catch {
@@ -238,19 +252,19 @@ pub fn run_with_args(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, 
         } catch {
             btok.vocab.LoadError.MissingVocab { name } => {
                 std.sys.Stdio.eprintln("btok: vocab '$name' not found; pass --vocab PATH or set BTOK_VOCAB_DIR")
-                return 2
+                return .Exit { code: 2 }
             },
             btok.vocab.LoadError.ChecksumMismatch { expected, actual } => {
                 std.sys.Stdio.eprintln("btok: vocab SHA-256 mismatch (expected $expected, got $actual); use --allow-unverified-vocab to override")
-                return 2
+                return .Exit { code: 2 }
             },
             btok.vocab.LoadError.Io { message } => {
                 std.sys.Stdio.eprintln("btok: $message")
-                return 2
+                return .Exit { code: 2 }
             },
             btok.vocab.LoadError.Parse { line } => {
                 std.sys.Stdio.eprintln("btok: invalid vocab line $line")
-                return 2
+                return .Exit { code: 2 }
             },
         }
         maybe_vocab = .Some(move v)
@@ -273,11 +287,11 @@ pub fn run_with_args(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, 
         } catch {
             std.sys.IoError { path, .. } => {
                 std.sys.Stdio.eprintln("btok: failed to discover files at '$path'")
-                return 2
+                return .Exit { code: 2 }
             },
             _ => {
                 std.sys.Stdio.eprintln("btok: failed to read git index")
-                return 2
+                return .Exit { code: 2 }
             },
         }
     }
@@ -302,41 +316,81 @@ pub fn run_with_args(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, 
         max_file_tokens: max_file_tokens,
         has_price: has_price,
         price_cents_per_1m: price_cents,
-        model_name: model_name,
+        model_name: model_name.clone(),
         top_n: args.top,
         show_tree: args.tree,
+    }
+
+    if args.tui {
+        let filtered = if args.agents {
+            let kept = Vec.new<btok_core.tree.FileRecord>()
+            for r in records {
+                if btok_core.agents.classify(r.path).is_some() {
+                    kept.push(r.clone())
+                }
+            }
+            kept
+        } else {
+            records
+        }
+        let title = if args.agents { "btok --agents" } else { "btok" }
+        let st = btok.tui.ExplorerState {
+            records: move filtered,
+            current_dir: ".",
+            cursor: 0,
+            sort_mode: .Tokens,
+            filtering: false,
+            filter: "",
+            context_window: ctx_win,
+            budget: budget,
+            max_file_tokens: max_file_tokens,
+            has_price: has_price,
+            price_cents_per_1m: price_cents,
+            model_name: model_name,
+            title: title,
+            status_msg: "",
+            pending_open_path: "",
+            quit_requested: false,
+        }
+        return .LaunchTui { state: move st }
     }
 
     if args.agents {
         let arep = btok_core.agents.build_report(records, ropts)
         if check_mode {
             if !arep.all_gates_passed {
-                if !write_stdout(btok_core.agents.format_check_summary(arep)) { return 2 }
-                return 1
+                if !write_stdout(btok_core.agents.format_check_summary(arep)) { return .Exit { code: 2 } }
+                return .Exit { code: 1 }
             }
-            return 0
+            return .Exit { code: 0 }
         }
         let rendered = btok_core.agents.render(arep, fmt)
-        if !write_stdout(rendered) { return 2 }
-        return if !arep.all_gates_passed { 1 } else { 0 }
+        if !write_stdout(rendered) { return .Exit { code: 2 } }
+        return .Exit { code: if !arep.all_gates_passed { 1 } else { 0 } }
     }
 
     let report = btok_core.tree.build_report(records, ropts, sip_key)
     if check_mode {
         if !report.all_gates_passed {
-            if !write_stdout(btok_core.tree.format_check_summary(report)) { return 2 }
-            return 1
+            if !write_stdout(btok_core.tree.format_check_summary(report)) { return .Exit { code: 2 } }
+            return .Exit { code: 1 }
         }
-        return 0
+        return .Exit { code: 0 }
     }
     let rendered = btok_core.format_report(report, fmt)
-    if !write_stdout(rendered) { return 2 }
+    if !write_stdout(rendered) { return .Exit { code: 2 } }
 
-    if !report.all_gates_passed { 1 } else { 0 }
+    .Exit { code: if !report.all_gates_passed { 1 } else { 0 } }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        run_with_args(std.os.args())
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        match run_dispatch(std.os.args()) {
+            .Exit { code } => code,
+            .LaunchTui { state } => {
+                let st = state
+                btok.tui.launch(mut st)
+            },
+        }
     }
 }
