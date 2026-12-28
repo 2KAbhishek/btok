@@ -76,6 +76,14 @@ $ btok --top 5 --tree --budget 200k .
 
 ### 💻 Installation
 
+#### 🍺 Homebrew (macOS arm64 & Linux)
+
+```bash
+brew install 2KAbhishek/tap/btok
+```
+
+#### ⚡ Quick Install Script
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/2KAbhishek/btok/main/scripts/install.sh | sh
 ```
