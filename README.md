@@ -1,6 +1,32 @@
-# btok
+<div align = "center">
 
-> Context-aware `tokei` in pure Blood — lines of code, LLM tokens, and `--budget` CI/agent gates in a single **1.4 MB** zero-dependency native binary + **19.1 KB gzipped** freestanding WebAssembly browser demo.
+<h1><a href="https://github.com/2kabhishek/btok">btok</a></h1>
+
+<a href="https://github.com/2KAbhishek/btok/blob/main/LICENSE">
+<img alt="License" src="https://img.shields.io/github/license/2kabhishek/btok?style=flat&color=eee&label="> </a>
+
+<a href="https://github.com/2KAbhishek/btok/graphs/contributors">
+<img alt="People" src="https://img.shields.io/github/contributors/2kabhishek/btok?style=flat&color=ffaaf2&label=People"> </a>
+
+<a href="https://github.com/2KAbhishek/btok/stargazers">
+<img alt="Stars" src="https://img.shields.io/github/stars/2kabhishek/btok?style=flat&color=98c379&label=Stars"></a>
+
+<a href="https://github.com/2KAbhishek/btok/network/members">
+<img alt="Forks" src="https://img.shields.io/github/forks/2kabhishek/btok?style=flat&color=66a8e0&label=Forks"> </a>
+
+<a href="https://github.com/2KAbhishek/btok/watchers">
+<img alt="Watches" src="https://img.shields.io/github/watchers/2kabhishek/btok?style=flat&color=f5d08b&label=Watches"> </a>
+
+<a href="https://github.com/2KAbhishek/btok/pulse">
+<img alt="Last Updated" src="https://img.shields.io/github/last-commit/2kabhishek/btok?style=flat&color=e06c75&label="> </a>
+
+<h3>Context-Aware LOC & LLM Token Counter! 📊⚡</h3>
+
+</div>
+
+Love `tokei`, but keep hitting LLM context limits and wondering which files are eating your tokens? Well, me too!
+
+`btok` is a fast, zero-dependency CLI written in pure [Blood](https://github.com/anomalyco/blood) that counts lines of code (`code`, `comment`, `blank`), LLM tokens, and CI context-window budgets in a single **1.4 MB** native binary — plus a **19.1 KB gzipped** freestanding WebAssembly demo that runs right in your browser.
 
 ```text
 $ btok --top 5 --tree --budget 200k .
@@ -17,54 +43,69 @@ $ btok --top 5 --tree --budget 200k .
  ────────────────────────────────────────────────────────────────────────────────
  Total              29       2.9k        112        286          38.8k     19.4%
 
+ Directory rollup:
+   ./core/src                                 15.3k tok  (39.6%)
+   ./cli/src                                   8.6k tok  (22.2%)
+   ./web                                       7.7k tok  (19.7%)
+
+ Top token-heavy files:
+   1. ./web/host.js                               4.8k tok  (12.4%)
+   2. ./core/src/lang.blood                       3.8k tok  (9.9%)
+   3. ./core/src/tree.blood                       2.9k tok  (7.4%)
+
  Budget check: 38.8k / 200.0k PASS (161.2k remaining)
 ```
 
-## Features
+## ✨ Features
 
-- **LOC + LLM tokens together:** counts `code`, `comment` (incl. nested block comments & Python docstrings), `blank`, tokens, and `%Ctx` (default `--context 200k`).
-- **Two-tier tokenization (TLS-free runtime):**
-  - Default **`~est`**: O(1)-memory UTF-8-aware estimator weighting identifiers, punctuation/operators, indent runs, numbers, and multi-byte UTF-8 (CJK, Indic, Emoji). Safe on huge single-line minified files.
-  - Optional **`--exact o200k_base | cl100k_base`**: loads a local `.tiktoken` vocab file from `--vocab <path>` or `$BTOK_VOCAB_DIR`, verified offline via SHA-256 (`std.crypto.Sha256` corruption check; override with `--allow-unverified-vocab`).
-- **Discovery powered by Blood's `pkg/walk` & `pkg/git`:** honors `.gitignore`, `.ignore`, global ignore, and `.btokignore`; binary null-byte sniff (first 8 KiB); no symlink following by default; tags lockfiles in `--top`; plus `--tracked` (reads `.git/index`), explicit paths, and `--stdin`.
-- **CI & agent gates:** `--budget <N>` prints the full report + `PASS`/`FAIL` line and exits `1` on overflow (`0` pass, `2` CLI/IO error).
-- **Git diff token deltas:** `--diff [--ref <REF>]` reports `+/-` line token deltas and impacted full-file context totals.
-- **4 output formats:** aligned terminal table (default), `--json`, `--format md`, and spec-compliant **`--format toon`** ([toon-format/spec](https://github.com/toon-format/spec)).
-- **Shell completions:** `btok --completions bash|zsh|fish` via Blood's built-in `cli.complete`.
-- **Freestanding Wasm demo (`web/`):** `46 KB` raw / **`19.1 KB` gzipped** `btok_core.wasm` with zero host imports. Paste code, drag-and-drop folders, or scan public GitHub repo URLs straight in your browser.
+- **LOC + LLM Tokens Together**: Counts `code`, `comment` (nested block comments and Python docstrings included), `blank`, tokens, and `%Ctx` against a default `200k` context window across ~45 languages
+- **Two-Tier Tokenization (TLS-Free Runtime)**: Ships a fast, O(1)-memory UTF-8 estimator (`~est`) safe on huge minified files, plus optional exact BPE (`o200k_base` / `cl100k_base`) via local `.tiktoken` vocab files
+- **Smart Discovery**: Powered by Blood's `pkg/walk` and `pkg/git` — honors `.gitignore`, `.ignore`, global ignore, and `.btokignore`, skips binaries via null-byte sniffing, tags lockfiles in `--top`, and supports `--tracked` and `--stdin`
+- **CI & Agent Budget Gates**: `--budget <N>` prints the full report with a `PASS`/`FAIL` summary and exits `1` on overflow (`0` pass, `2` CLI/IO error)
+- **Git Diff Token Deltas**: `--diff [--ref <REF>]` reports `+/-` line token deltas and impacted full-file context totals
+- **4 Output Formats**: Aligned terminal table (default), `--json`, `--format md`, and spec-compliant **`--format toon`** ([toon-format/spec](https://github.com/toon-format/spec))
+- **Shell Completions**: Built-in `btok --completions bash|zsh|fish` generated via Blood's `cli.complete`
+- **Freestanding Wasm Browser Demo**: `46 KB` raw / **`19.1 KB` gzipped** `btok_core.wasm` with zero host imports — paste code, drag-and-drop folders, or scan public GitHub repo URLs in `web/`
 
-## Install
+## ⚡ Setup
 
-### Prebuilt binary (Linux x86-64/arm64, macOS arm64)
+### 📋 Requirements
 
-```sh
+- **Prebuilt binary**: Linux (`x86_64` / `arm64`) or macOS (`arm64`)
+- **Build from source**: [Blood `0.0.25`](https://github.com/anomalyco/blood), `clang` 16+, and `lld` (`wasm-ld`) for WebAssembly builds
+
+### 💻 Installation
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/2KAbhishek/btok/main/scripts/install.sh | sh
 ```
 
-### Build from source (Blood `0.0.25`)
+#### 🛠️ Build from Source
 
-```sh
-# Install Blood 0.0.25 + clang (+ lld for Wasm)
-git clone https://github.com/2KAbhishek/btok && cd btok
+```bash
+git clone https://github.com/2kabhishek/btok
+cd btok
+
 blood test
 blood build btok.main --release -o target/btok
 blood build btok_wasm --emit cdylib --opt z --target wasm32-unknown-unknown -o web/btok_core.wasm
 ```
 
-## Exact BPE Vocab Setup (Optional, Offline)
+#### 📦 Optional: Exact BPE Vocabs (Offline)
 
-`btok` never makes TLS connections at runtime (Blood's `pkg/tls` and `std.crypto` are unaudited in `0.x`). Fetch official vocab files with system `curl` + `sha256sum`:
+`btok` never opens TLS connections at runtime (Blood's `pkg/tls` and `std.crypto` are unaudited in `0.x`). Fetch official vocab files with `curl` + system `sha256sum`:
 
-```sh
+```bash
 ./scripts/fetch-vocab.sh o200k_base    # or cl100k_base
 btok --exact o200k_base .
 ```
 
-> **Note:** On-load SHA-256 checking uses Blood's `std.crypto.Sha256` strictly as an offline accidental-corruption check, not a cryptographic security boundary. Download verification in `scripts/fetch-vocab.sh` uses your system `sha256sum`/`shasum`.
+- `BTOK_VOCAB_DIR`: Optional directory containing `o200k_base.tiktoken` / `cl100k_base.tiktoken` (defaults to `$XDG_CACHE_HOME/btok` or `~/.cache/btok`)
+- On-load SHA-256 checking uses Blood's `std.crypto.Sha256` strictly as an offline accidental-corruption check (override with `--allow-unverified-vocab`)
 
-## Usage
+### 🚀 Usage
 
-```sh
+```bash
 btok                                  # scan current dir (table + %Ctx vs 200k)
 btok --budget 128k --top 10 .         # CI/agent gate (exit 1 if over 128k)
 btok --tracked --tree src/            # only git-tracked files + directory rollup
@@ -76,19 +117,58 @@ find src -name '*.ts' | btok --stdin  # explicit file list from stdin
 btok --completions zsh > _btok        # shell completions (bash, zsh, fish)
 ```
 
-## Architecture
+#### ⌨️ Key Flags
 
-Compiler-enforced Blood workspace (`workspace.blood`, `toolchain: "0.0.25"`):
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--format` | `table` | Output format: `table`, `json`, `md`, `toon` (`--json` shorthand) |
+| `--context` | `200k` | Context window used for the `%Ctx` column |
+| `--budget` | — | Exit `1` if total tokens exceed limit (e.g. `128k`, `1.5m`) |
+| `--top` | `0` | Show the N heaviest files by tokens (tags lockfiles) |
+| `--tree` | `false` | Show directory-level token rollup |
+| `--tracked` | `false` | Scan only git-tracked files via `.git/index` (`pkg/git`) |
+| `--diff` / `--ref` | `false` | Report git diff `+/-` token deltas and impacted file totals |
+| `--exact` / `--vocab` | `~est` | Exact BPE mode (`o200k_base` / `cl100k_base`) from local file |
+| `--completions` | — | Generate shell completions for `bash`, `zsh`, or `fish` |
 
-- `core/` (`caps: []`) — zero host access; compiles cleanly to native and freestanding `wasm32-unknown-unknown`.
-- `wasm/` (`caps: []`) — exports `btok_estimate` and `btok_analyze_file` (46 KB raw / 19.1 KB gzipped).
-- `cli/` (`caps: [.Fs, .Env, .Stdio, .Process, .Random]`) — wraps `pkg/walk`, `pkg/git`, `std.sys.Process`, `std.crypto.Sha256`, and `@derive(cli.Command)`.
-- `web/` — zero-bundler static HTML/CSS/JS demo deployed to GitHub Pages.
+#### 📊 Benchmarks
 
-## Benchmarks
+Run `./scripts/bench.sh <path>` to compare `btok` against `tokei`, `scc`, `cloc`, and `repomix` on your machine.
 
-Run `./scripts/bench.sh <path>` to compare `btok` against `tokei`, `scc`, `cloc`, and `repomix` on your machine (covering both small repos and large monorepos).
+## 🧑‍💻 Behind The Code
 
-## License
+### 🌈 Inspiration
 
-MIT — see [LICENSE](LICENSE).
+I wanted a single, zero-dependency replacement for `cloc` (no Perl dependencies!), and with AI coding agents now part of every workflow, counting **lines + LLM tokens** together in one instant binary just made sense. Building it in Blood also let me test compiler-enforced `caps: []` boundaries and freestanding Wasm sizes firsthand.
+
+### 💡 Challenges/Learnings
+
+- Enforcing `caps: []` on `core/` and `wasm/` in `workspace.blood` caught host-effect leaks at compile time — including `std.SecureMap.new()` requiring `std.sys.Random`, solved by passing a `std.crypto.SipKey` into `with_key()`.
+- Using Blood's `pkg/walk` and `pkg/git` avoided hand-rolling `.gitignore` and `.git/index` parsers while keeping `MemFs` and `Stdio.Capture` tests fast and deterministic.
+- `blood build --emit cdylib --opt z --target wasm32-unknown-unknown` produced a **46 KB raw / 19.1 KB gzipped** module with zero host imports.
+
+### 🧰 Tooling
+
+- [dots2k](https://github.com/2kabhishek/dots2k) — Dev Environment
+- [nvim2k](https://github.com/2kabhishek/nvim2k) — Personalized Editor
+
+### 🔍 More Info
+
+- [tdo](https://github.com/2kabhishek/tdo) — Fast & simple CLI note taking
+- [tmux-tea](https://github.com/2kabhishek/tmux-tea) — tmux sessions as easy as tea
+- [gh-repo-man](https://github.com/2kabhishek/gh-repo-man) — Manage GitHub repositories with ease
+
+<hr>
+
+<div align="center">
+
+<strong>⭐ hit the star button if you found this useful ⭐</strong><br>
+
+<a href="https://github.com/2KAbhishek/btok">Source</a>
+| <a href="https://2kabhishek.github.io/blog" target="_blank">Blog </a>
+| <a href="https://twitter.com/2kabhishek" target="_blank">Twitter </a>
+| <a href="https://linkedin.com/in/2kabhishek" target="_blank">LinkedIn </a>
+| <a href="https://2kabhishek.github.io/links" target="_blank">More Links </a>
+| <a href="https://2kabhishek.github.io/projects" target="_blank">Other Projects </a>
+
+</div>
