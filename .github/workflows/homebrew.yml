@@ -1,0 +1,98 @@
+name: Bump Homebrew Formula
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  homebrew:
+    name: Update 2KAbhishek/homebrew-tap
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.release.tag_name }}"
+          gh release download "$TAG" -R "${{ github.repository }}" -p "SHA256SUMS.txt" --clobber
+
+      - name: Checkout 2KAbhishek/homebrew-tap
+        uses: actions/checkout@v4
+        with:
+          repository: 2KAbhishek/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Generate Formula/btok.rb and open PR
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import textwrap
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          version = tag.lstrip("v")
+          sums = {}
+          for line in Path("SHA256SUMS.txt").read_text().splitlines():
+              parts = line.strip().split()
+              if len(parts) == 2:
+                  sums[parts[1].lstrip("*")] = parts[0]
+
+          formula = textwrap.dedent(f"""\
+              class Btok < Formula
+                desc "Context-aware LOC and LLM token counter"
+                homepage "https://github.com/2KAbhishek/btok"
+                version "{version}"
+                license "GPL-3.0-or-later"
+
+                on_macos do
+                  on_arm do
+                    url "https://github.com/2KAbhishek/btok/releases/download/{tag}/btok-macos-arm64.tar.gz"
+                    sha256 "{sums['btok-macos-arm64.tar.gz']}"
+                  end
+                end
+
+                on_linux do
+                  on_arm do
+                    url "https://github.com/2KAbhishek/btok/releases/download/{tag}/btok-linux-arm64.tar.gz"
+                    sha256 "{sums['btok-linux-arm64.tar.gz']}"
+                  end
+                  on_intel do
+                    url "https://github.com/2KAbhishek/btok/releases/download/{tag}/btok-linux-x86_64.tar.gz"
+                    sha256 "{sums['btok-linux-x86_64.tar.gz']}"
+                  end
+                end
+
+                def install
+                  bin.install "btok"
+                  generate_completions_from_executable(bin/"btok", "--completions")
+                end
+
+                test do
+                  (testpath/"hello.py").write("print('hello')\\n")
+                  assert_match "Python", shell_output("#{{bin}}/btok #{{testpath}}")
+                end
+              end
+          """)
+          Path("homebrew-tap/Formula/btok.rb").write_text(formula)
+          PY
+
+          cd homebrew-tap
+          BRANCH="btok-${TAG}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add Formula/btok.rb
+          if git diff --cached --quiet; then
+            echo "Formula/btok.rb already up to date."
+            exit 0
+          fi
+          git commit -m "btok ${TAG}"
+          git push -f -u origin "$BRANCH"
+          gh pr create --base main --head "$BRANCH" \
+            --title "btok ${TAG}" \
+            --body "Updates \`Formula/btok.rb\` for release [${TAG}](https://github.com/2KAbhishek/btok/releases/tag/${TAG})." \
+            || echo "PR already exists for ${BRANCH}"
