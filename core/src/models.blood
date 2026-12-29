@@ -35,8 +35,7 @@ pub fn merge_presets(extras: [ModelPreset]) -> Vec<ModelPreset> {
     for ex in extras {
         let ex_id = btok_core.lang.lower_ascii(ex.id.trim())
         let ex_alias = btok_core.lang.lower_ascii(ex.alias.trim())
-        let replaced = false
-        for i in 0..out.len() {
+        let replaced = for i in 0..out.len() {
             if btok_core.lang.lower_ascii(out[i].id) == ex_id {
                 out[i] = ModelPreset {
                     id: ex_id.clone(),
@@ -44,9 +43,10 @@ pub fn merge_presets(extras: [ModelPreset]) -> Vec<ModelPreset> {
                     context_window: ex.context_window,
                     input_cents_per_1m: ex.input_cents_per_1m,
                 }
-                replaced = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !replaced {
             out.push(ModelPreset {

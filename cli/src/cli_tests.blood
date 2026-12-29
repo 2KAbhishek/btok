@@ -135,3 +135,66 @@ test "cli --agents discovers dot-dirs and reports prompt tax" {
         assert !out.contains("src.blood")
     }
 }
+
+test "config merges global and project .btok.toml, respects .git stop, and CLI overrides" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Random.Fixed } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        std.sys.Fs.make_dir_all("/xdg/btok")?
+        std.sys.Fs.write("/xdg/btok/config.toml", b"top = 5\nignore = [\"*.snap\"]\n[models.local-dev]\nalias = \"dev\"\nprice_per_1m = 0.0\ncontext = \"64k\"\n")?
+
+        std.sys.Fs.make_dir_all("/outer/repo/.git")?
+        std.sys.Fs.make_dir_all("/outer/repo/sub")?
+        std.sys.Fs.write("/outer/.btok.toml", b"budget = \"1\"\n")?
+        std.sys.Fs.write("/outer/repo/.btok.toml", b"model = \"local-dev\"\nignore = [\"gen/**\"]\n")?
+        std.sys.Fs.write("/outer/repo/sub/keep.blood", b"pub fn keep() -> u64 { 1 }\n")?
+        std.sys.Fs.write("/outer/repo/sub/drop.snap", b"snapshot content\n")?
+        std.sys.Fs.make_dir_all("/outer/repo/sub/gen")?
+        std.sys.Fs.write("/outer/repo/sub/gen/auto.blood", b"pub fn gen() -> u64 { 2 }\n")?
+
+        // Project .btok.toml discovered upward from sub, stopping at .git (ignores /outer/.btok.toml budget=1).
+        let code = run_args(["--json", "/outer/repo/sub"])
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"context_window\":64000")
+        assert out.contains("\"model_name\":\"local-dev\"")
+        assert out.contains("\"files\":1")
+    }
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Random.Fixed } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        std.sys.Fs.make_dir_all("/xdg/btok")?
+        std.sys.Fs.write("/xdg/btok/config.toml", b"format = \"json\"\ntop = 9\n")?
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.Fs.write("/repo/a.blood", b"pub fn a() -> u64 { 1 }\n")?
+
+        // Explicit CLI --format table --top 0 overrides config.
+        let code = run_args(["--format", "table", "--top", "0", "/repo"])
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Language")
+        assert !out.contains("\"total_tokens\"")
+    }
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.Fs.write("/repo/.btok.toml", b"budgt = \"10k\"\n")?
+        let code = run_args(["/repo"])
+        assert code == 2
+        assert run_args(["--no-config", "/repo"]) == 0
+    }
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.Fs.write("/repo/only.toml", b"[models.custom]\nprice_per_1m = 1.50\ncontext = \"100k\"\n")?
+        let code = run_args(["--no-config", "--config", "/repo/only.toml", "--list-models"])
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("custom")
+    }
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Random.Fixed } {
+        let code = run_args(["--config", "/does-not-exist.toml"])
+        assert code == 2
+    }
+}
+

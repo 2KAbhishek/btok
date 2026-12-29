@@ -1,0 +1,465 @@
+/// Single-file TOML configuration loader for `.btok.toml` and global
+/// `$XDG_CONFIG_HOME/btok/config.toml` (`~/.config/btok/config.toml`).
+/// Strict validation: unknown keys, wrong types, or invalid values fail with `ConfigError`.
+namespace btok.config
+
+@derive(Show)
+pub struct ConfigError {
+    path: str,
+    message: str,
+}
+
+pub struct Config {
+    format: Option<str>,
+    context: Option<str>,
+    budget: Option<str>,
+    max_file_tokens: Option<str>,
+    budget_delta: Option<str>,
+    top: Option<u64>,
+    tree: Option<bool>,
+    check: Option<bool>,
+    model: Option<str>,
+    price_cents_per_1m: Option<u64>,
+    exact: Option<str>,
+    vocab: Option<str>,
+    hidden: Option<bool>,
+    no_ignore: Option<bool>,
+    follow_symlinks: Option<bool>,
+    tracked: Option<bool>,
+    agents: Option<bool>,
+    include_global: Option<bool>,
+    ignore: Vec<str>,
+    models: Vec<btok_core.models.ModelPreset>,
+}
+
+pub fn Config.empty() -> Config {
+    Config {
+        format: .None,
+        context: .None,
+        budget: .None,
+        max_file_tokens: .None,
+        budget_delta: .None,
+        top: .None,
+        tree: .None,
+        check: .None,
+        model: .None,
+        price_cents_per_1m: .None,
+        exact: .None,
+        vocab: .None,
+        hidden: .None,
+        no_ignore: .None,
+        follow_symlinks: .None,
+        tracked: .None,
+        agents: .None,
+        include_global: .None,
+        ignore: Vec.new<str>(),
+        models: Vec.new<btok_core.models.ModelPreset>(),
+    }
+}
+
+/// Merge `over` on top of `base` (scalars override, `ignore` unions, `models` merge by id).
+pub fn merge(base: Config, over: Config) -> Config {
+    let ignore = Vec.with_capacity<str>(base.ignore.len() + over.ignore.len())
+    let seen = Set.new<str>()
+    for pat in base.ignore {
+        if !seen.contains(pat) {
+            seen.insert(pat.clone())
+            ignore.push(pat.clone())
+        }
+    }
+    for pat in over.ignore {
+        if !seen.contains(pat) {
+            seen.insert(pat.clone())
+            ignore.push(pat.clone())
+        }
+    }
+
+    let models = Vec.with_capacity<btok_core.models.ModelPreset>(base.models.len() + over.models.len())
+    for m in base.models {
+        models.push(m.clone())
+    }
+    for om in over.models {
+        let oid = btok_core.lang.lower_ascii(om.id.trim())
+        let replaced = for i in 0..models.len() {
+            if btok_core.lang.lower_ascii(models[i].id.trim()) == oid {
+                models[i] = om.clone()
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced {
+            models.push(om.clone())
+        }
+    }
+
+    Config {
+        format: if over.format.is_some() { over.format.clone() } else { base.format.clone() },
+        context: if over.context.is_some() { over.context.clone() } else { base.context.clone() },
+        budget: if over.budget.is_some() { over.budget.clone() } else { base.budget.clone() },
+        max_file_tokens: if over.max_file_tokens.is_some() { over.max_file_tokens.clone() } else { base.max_file_tokens.clone() },
+        budget_delta: if over.budget_delta.is_some() { over.budget_delta.clone() } else { base.budget_delta.clone() },
+        top: if over.top.is_some() { over.top } else { base.top },
+        tree: if over.tree.is_some() { over.tree } else { base.tree },
+        check: if over.check.is_some() { over.check } else { base.check },
+        model: if over.model.is_some() { over.model.clone() } else { base.model.clone() },
+        price_cents_per_1m: if over.price_cents_per_1m.is_some() { over.price_cents_per_1m } else { base.price_cents_per_1m },
+        exact: if over.exact.is_some() { over.exact.clone() } else { base.exact.clone() },
+        vocab: if over.vocab.is_some() { over.vocab.clone() } else { base.vocab.clone() },
+        hidden: if over.hidden.is_some() { over.hidden } else { base.hidden },
+        no_ignore: if over.no_ignore.is_some() { over.no_ignore } else { base.no_ignore },
+        follow_symlinks: if over.follow_symlinks.is_some() { over.follow_symlinks } else { base.follow_symlinks },
+        tracked: if over.tracked.is_some() { over.tracked } else { base.tracked },
+        agents: if over.agents.is_some() { over.agents } else { base.agents },
+        include_global: if over.include_global.is_some() { over.include_global } else { base.include_global },
+        ignore: move ignore,
+        models: move models,
+    }
+}
+
+fn expect_str(path: str, key: str, v: toml.Value) -> str fails { ConfigError } {
+    match v {
+        .Str { v: s } => s.clone(),
+        _ => fail ConfigError { path: path.clone(), message: "key '$key' must be a string" },
+    }
+}
+
+fn expect_bool(path: str, key: str, v: toml.Value) -> bool fails { ConfigError } {
+    match v {
+        .Bool { v: b } => b,
+        _ => fail ConfigError { path: path.clone(), message: "key '$key' must be a boolean" },
+    }
+}
+
+fn expect_u64(path: str, key: str, v: toml.Value) -> u64 fails { ConfigError } {
+    match v {
+        .Int { v: n } => {
+            if n < 0 {
+                fail ConfigError { path: path.clone(), message: "key '$key' must be a non-negative integer" }
+            }
+            n.to_u64()
+        },
+        _ => fail ConfigError { path: path.clone(), message: "key '$key' must be an integer" },
+    }
+}
+
+fn expect_token_str(path: str, key: str, v: toml.Value) -> str fails { ConfigError } {
+    match v {
+        .Str { v: s } => {
+            if btok_core.tree.parse_token_count(s).is_none() {
+                fail ConfigError { path: path.clone(), message: "key '$key' has invalid token count '$s'" }
+            }
+            s.clone()
+        },
+        .Int { v: n } => {
+            if n < 0 {
+                fail ConfigError { path: path.clone(), message: "key '$key' must be non-negative" }
+            }
+            "$n"
+        },
+        _ => fail ConfigError { path: path.clone(), message: "key '$key' must be a token count string (e.g. \"128k\") or integer" },
+    }
+}
+
+fn expect_price_cents(path: str, key: str, v: toml.Value) -> u64 fails { ConfigError } {
+    match v {
+        .Float { v: f } => {
+            if f < 0.0 || f != f {
+                fail ConfigError { path: path.clone(), message: "key '$key' must be a non-negative number" }
+            }
+            (f * 100.0 + 0.5).to_u64()
+        },
+        .Int { v: n } => {
+            if n < 0 {
+                fail ConfigError { path: path.clone(), message: "key '$key' must be non-negative" }
+            }
+            n.to_u64() * 100
+        },
+        .Str { v: s } => {
+            let .Some(c) = btok_core.models.parse_price_cents(s) else {
+                fail ConfigError { path: path.clone(), message: "key '$key' has invalid price '$s'" }
+            }
+            c
+        },
+        _ => fail ConfigError { path: path.clone(), message: "key '$key' must be a USD number (e.g. 2.50)" },
+    }
+}
+
+fn parse_model_table(path: str, id: str, v: toml.Value) -> btok_core.models.ModelPreset fails { ConfigError } {
+    let entries = match v {
+        .Table { entries } => entries,
+        _ => fail ConfigError { path: path.clone(), message: "models.'$id' must be a table" },
+    }
+    let alias = ""
+    let has_price = false
+    let price_cents: u64 = 0
+    let has_ctx = false
+    let ctx_win: u64 = 0
+
+    for entry in entries {
+        match entry.key {
+            "alias" => {
+                alias = expect_str(path, "models.$id.alias", entry.value)?
+            },
+            "price_per_1m" => {
+                price_cents = expect_price_cents(path, "models.$id.price_per_1m", entry.value)?
+                has_price = true
+            },
+            "context" => {
+                let raw = expect_token_str(path, "models.$id.context", entry.value)?
+                let .Some(c) = btok_core.tree.parse_token_count(raw) else {
+                    fail ConfigError { path: path.clone(), message: "models.$id.context invalid token count '$raw'" }
+                }
+                ctx_win = c
+                has_ctx = true
+            },
+            _ => fail ConfigError { path: path.clone(), message: "unknown key 'models.$id.${entry.key}'" },
+        }
+    }
+    if !has_price {
+        fail ConfigError { path: path.clone(), message: "models.'$id' requires 'price_per_1m'" }
+    }
+    if !has_ctx {
+        fail ConfigError { path: path.clone(), message: "models.'$id' requires 'context'" }
+    }
+    btok_core.models.ModelPreset {
+        id: btok_core.lang.lower_ascii(id.trim()),
+        alias: btok_core.lang.lower_ascii(alias.trim()),
+        context_window: ctx_win,
+        input_cents_per_1m: price_cents,
+    }
+}
+
+/// Strictly parse TOML text into a `Config`. Fails on unknown keys, wrong types, or bad values.
+pub fn parse_text(path: str, text: str) -> Config fails { ConfigError } {
+    let root = toml.parse(text) catch {
+        e => fail ConfigError { path: path.clone(), message: "TOML syntax error at line ${e.line}:${e.col}: ${e.msg}" },
+    }
+    let entries = match root {
+        .Table { entries } => entries,
+        _ => fail ConfigError { path: path.clone(), message: "top-level config must be a TOML table" },
+    }
+    let cfg = Config.empty()
+    for entry in entries {
+        match entry.key {
+            "format" => {
+                let s = expect_str(path, "format", entry.value)?
+                let low = btok_core.lang.lower_ascii(s)
+                if low != "table" && low != "json" && low != "md" && low != "markdown" && low != "toon" {
+                    fail ConfigError { path: path.clone(), message: "invalid format '$s' (expected table, json, md, or toon)" }
+                }
+                cfg.format = .Some(low)
+            },
+            "context" => { cfg.context = .Some(expect_token_str(path, "context", entry.value)?) },
+            "budget" => { cfg.budget = .Some(expect_token_str(path, "budget", entry.value)?) },
+            "max_file_tokens" => { cfg.max_file_tokens = .Some(expect_token_str(path, "max_file_tokens", entry.value)?) },
+            "budget_delta" => { cfg.budget_delta = .Some(expect_token_str(path, "budget_delta", entry.value)?) },
+            "top" => { cfg.top = .Some(expect_u64(path, "top", entry.value)?) },
+            "tree" => { cfg.tree = .Some(expect_bool(path, "tree", entry.value)?) },
+            "check" => { cfg.check = .Some(expect_bool(path, "check", entry.value)?) },
+            "model" => { cfg.model = .Some(expect_str(path, "model", entry.value)?) },
+            "price_per_1m" => { cfg.price_cents_per_1m = .Some(expect_price_cents(path, "price_per_1m", entry.value)?) },
+            "exact" => {
+                let s = expect_str(path, "exact", entry.value)?
+                if s.len() > 0 && s != "o200k_base" && s != "cl100k_base" {
+                    fail ConfigError { path: path.clone(), message: "invalid exact encoding '$s' (expected o200k_base or cl100k_base)" }
+                }
+                cfg.exact = .Some(s)
+            },
+            "vocab" => { cfg.vocab = .Some(expect_str(path, "vocab", entry.value)?) },
+            "hidden" => { cfg.hidden = .Some(expect_bool(path, "hidden", entry.value)?) },
+            "no_ignore" => { cfg.no_ignore = .Some(expect_bool(path, "no_ignore", entry.value)?) },
+            "follow_symlinks" => { cfg.follow_symlinks = .Some(expect_bool(path, "follow_symlinks", entry.value)?) },
+            "tracked" => { cfg.tracked = .Some(expect_bool(path, "tracked", entry.value)?) },
+            "agents" => { cfg.agents = .Some(expect_bool(path, "agents", entry.value)?) },
+            "include_global" => { cfg.include_global = .Some(expect_bool(path, "include_global", entry.value)?) },
+            "ignore" => {
+                match entry.value {
+                    .Array { items } => {
+                        for item in items {
+                            let pat = expect_str(path, "ignore[]", item)?
+                            let t = pat.trim()
+                            if t.len() > 0 {
+                                cfg.ignore.push(t)
+                            }
+                        }
+                    },
+                    _ => fail ConfigError { path: path.clone(), message: "key 'ignore' must be an array of strings" },
+                }
+            },
+            "models" => {
+                match entry.value {
+                    .Table { entries: m_entries } => {
+                        for me in m_entries {
+                            let preset = parse_model_table(path, me.key, me.value)?
+                            cfg.models.push(move preset)
+                        }
+                    },
+                    _ => fail ConfigError { path: path.clone(), message: "key 'models' must be a table of model presets" },
+                }
+            },
+            _ => fail ConfigError { path: path.clone(), message: "unknown config key '${entry.key}'" },
+        }
+    }
+    cfg
+}
+
+fn read_config_file(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ConfigError { path: path.clone(), message: "could not read config file" },
+        std.Malformed { .. } => fail ConfigError { path: path.clone(), message: "config file is not valid UTF-8" },
+    }
+    parse_text(path, text)?
+}
+
+/// Resolve user-global config path: `$XDG_CONFIG_HOME/btok/config.toml` or `~/.config/btok/config.toml`.
+pub fn global_config_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if xdg.len() > 0 {
+            return .Some(std.path.join(xdg, "btok/config.toml"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if home.len() > 0 {
+            return .Some(std.path.join(home, ".config/btok/config.toml"))
+        }
+    }
+    .None
+}
+
+/// Walk upward from `start` to find the nearest `.btok.toml`, stopping at `.git` root (inclusive).
+pub fn find_project_config(start: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = if start.len() == 0 { "." } else { start.clone() }
+    for _ in 0..64 {
+        let candidate = std.path.join(cur, ".btok.toml")
+        if std.sys.Fs.exists(candidate) ?? false {
+            return .Some(move candidate)
+        }
+        let git_marker = std.path.join(cur, ".git")
+        if std.sys.Fs.exists(git_marker) ?? false {
+            return .None
+        }
+        let next = std.path.parent(cur) catch {
+            NotFound { .. } => { return .None },
+        }
+        if next.len() == 0 || next == cur {
+            return .None
+        }
+        cur = move next
+    }
+    .None
+}
+
+/// Load effective merged config: global -> project `.btok.toml` (or `--config`).
+/// When `no_config` is true, skips global and project discovery (explicit `--config` still loads).
+pub fn load_effective(start_dir: str, explicit_config: str, no_config: bool) -> Config needs { std.sys.Fs, std.sys.Env } fails { ConfigError } {
+    let acc = Config.empty()
+    if !no_config {
+        if global_config_path() is .Some(gp) {
+            if std.sys.Fs.exists(gp) ?? false {
+                let gcfg = read_config_file(gp)?
+                acc = merge(acc, gcfg)
+            }
+        }
+    }
+
+    if explicit_config.len() > 0 {
+        let ecfg = read_config_file(explicit_config)?
+        acc = merge(acc, ecfg)
+    } else if !no_config {
+        if find_project_config(start_dir) is .Some(pp) {
+            let pcfg = read_config_file(pp)?
+            acc = merge(acc, pcfg)
+        }
+    }
+
+    acc
+}
+
+/// Tracks which CLI flags were explicitly supplied so CLI always wins over config defaults.
+@derive(Copy)
+pub struct ExplicitFlags {
+    format: bool,
+    json: bool,
+    context: bool,
+    budget: bool,
+    max_file_tokens: bool,
+    budget_delta: bool,
+    top: bool,
+    tree: bool,
+    check: bool,
+    model: bool,
+    price_per_1m: bool,
+    exact: bool,
+    vocab: bool,
+    hidden: bool,
+    no_ignore: bool,
+    follow_symlinks: bool,
+    tracked: bool,
+    agents: bool,
+    include_global: bool,
+}
+
+fn flag_name(arg: str) -> str {
+    for i in 0..arg.len() {
+        if arg.byte(i) == 61 {
+            return arg[0..i]
+        }
+    }
+    arg.clone()
+}
+
+/// Scan raw CLI arguments (before `--`) to determine which options were explicitly set.
+pub fn scan_explicit_flags(raw_args: [str]) -> ExplicitFlags {
+    let f = ExplicitFlags {
+        format: false,
+        json: false,
+        context: false,
+        budget: false,
+        max_file_tokens: false,
+        budget_delta: false,
+        top: false,
+        tree: false,
+        check: false,
+        model: false,
+        price_per_1m: false,
+        exact: false,
+        vocab: false,
+        hidden: false,
+        no_ignore: false,
+        follow_symlinks: false,
+        tracked: false,
+        agents: false,
+        include_global: false,
+    }
+    for a in raw_args {
+        if a == "--" {
+            break
+        }
+        match flag_name(a) {
+            "--format" => { f.format = true },
+            "--json" => { f.json = true },
+            "--context" => { f.context = true },
+            "--budget" => { f.budget = true },
+            "--max-file-tokens" => { f.max_file_tokens = true },
+            "--budget-delta" => { f.budget_delta = true },
+            "--top" => { f.top = true },
+            "--tree" => { f.tree = true },
+            "--check" | "--quiet" => { f.check = true },
+            "--model" => { f.model = true },
+            "--price-per-1m" => { f.price_per_1m = true },
+            "--exact" => { f.exact = true },
+            "--vocab" => { f.vocab = true },
+            "--hidden" => { f.hidden = true },
+            "--no-ignore" => { f.no_ignore = true },
+            "--follow-symlinks" => { f.follow_symlinks = true },
+            "--tracked" => { f.tracked = true },
+            "--agents" => { f.agents = true },
+            "--global" => { f.include_global = true },
+            _ => {},
+        }
+    }
+    f
+}

@@ -44,8 +44,12 @@ pub struct Args {
     stdin: bool,
     @cli.Command(help: "Include hidden files and directories")
     hidden: bool,
-    @cli.Command(long: "no-ignore", help: "Do not respect .gitignore/.ignore/.btokignore")
+    @cli.Command(long: "no-ignore", help: "Do not respect .gitignore/.ignore or config ignore patterns")
     no_ignore: bool,
+    @cli.Command(long: "config", help: "Path to an explicit TOML config file (replaces .btok.toml discovery)", default: "")
+    config_path: str,
+    @cli.Command(long: "no-config", help: "Disable global and project config file loading")
+    no_config: bool,
     @cli.Command(long: "follow-symlinks", help: "Follow symlinks while walking")
     follow_symlinks: bool,
     @cli.Command(help: "Report git diff token delta instead of full scan")
@@ -95,14 +99,20 @@ fn write_stdout(s: str) -> bool needs { std.sys.Stdio } {
     }
 }
 
-fn resolve_model_and_context(args: Args) -> (u64, bool, u64, str) fails { std.Malformed } {
+fn resolve_model_and_context(
+    model_arg: str,
+    context_arg: str,
+    price_arg: str,
+    cfg_price_cents: Option<u64>,
+    extra_models: [btok_core.models.ModelPreset],
+) -> (u64, bool, u64, str) fails { std.Malformed } {
     let ctx_win = btok_core.tree.DEFAULT_CONTEXT_WINDOW
     let has_price = false
     let price_cents: u64 = 0
     let model_name = ""
 
-    if args.model.len() > 0 {
-        let .Some(preset) = btok_core.models.lookup(args.model) else {
+    if model_arg.len() > 0 {
+        let .Some(preset) = btok_core.models.lookup_with(model_arg, extra_models) else {
             fail std.Malformed { at: 1 }
         }
         ctx_win = preset.context_window
@@ -111,19 +121,22 @@ fn resolve_model_and_context(args: Args) -> (u64, bool, u64, str) fails { std.Ma
         model_name = preset.id
     }
 
-    if args.context.len() > 0 {
-        let .Some(c) = btok_core.tree.parse_token_count(args.context) else {
+    if context_arg.len() > 0 {
+        let .Some(c) = btok_core.tree.parse_token_count(context_arg) else {
             fail std.Malformed { at: 2 }
         }
         ctx_win = c
     }
 
-    if args.price_per_1m.len() > 0 {
-        let .Some(p) = btok_core.models.parse_price_cents(args.price_per_1m) else {
+    if price_arg.len() > 0 {
+        let .Some(p) = btok_core.models.parse_price_cents(price_arg) else {
             fail std.Malformed { at: 3 }
         }
         has_price = true
         price_cents = p
+    } else if cfg_price_cents is .Some(cp) {
+        has_price = true
+        price_cents = cp
     }
 
     (ctx_win, has_price, price_cents, model_name)
@@ -136,17 +149,11 @@ pub enum Dispatch {
 
 /// Dispatch CLI args without requiring extern terminal/Libc services.
 pub fn run_dispatch(raw_args: Vec<str>) -> Dispatch needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random } {
+    let explicit = btok.config.scan_explicit_flags(raw_args)
     let args = try {
         cli.parse_versioned<Args>("btok", VERSION, raw_args)?
     } catch {
         u => { return .Exit { code: cli.report(u) } },
-    }
-
-    let check_mode = args.check || args.quiet
-
-    if args.list_models {
-        if !write_stdout(btok_core.models.format_model_table()) { return .Exit { code: 2 } }
-        return .Exit { code: 0 }
     }
 
     if args.completions.len() > 0 {
@@ -161,48 +168,84 @@ pub fn run_dispatch(raw_args: Vec<str>) -> Dispatch needs { std.sys.Fs, std.sys.
         return .Exit { code: 0 }
     }
 
-    let .Some(fmt) = parse_format(args.format, args.json) else {
-        std.sys.Stdio.eprintln("btok: unknown format '${args.format}' (expected table, json, md, or toon)")
+    let start_dir = if args.paths.len() > 0 { args.paths[0].clone() } else { "." }
+    let cfg = try {
+        btok.config.load_effective(start_dir, args.config_path, args.no_config)?
+    } catch {
+        btok.config.ConfigError { path, message } => {
+            std.sys.Stdio.eprintln("btok: config '$path': $message")
+            return .Exit { code: 2 }
+        },
+    }
+
+    let fmt_str = if explicit.format || explicit.json { args.format.clone() } else { cfg.format.clone() ?? args.format.clone() }
+    let as_json = explicit.json && args.json
+    let context_str = if explicit.context { args.context.clone() } else { cfg.context.clone() ?? args.context.clone() }
+    let budget_str = if explicit.budget { args.budget.clone() } else { cfg.budget.clone() ?? args.budget.clone() }
+    let max_file_str = if explicit.max_file_tokens { args.max_file_tokens.clone() } else { cfg.max_file_tokens.clone() ?? args.max_file_tokens.clone() }
+    let budget_delta_str = if explicit.budget_delta { args.budget_delta.clone() } else { cfg.budget_delta.clone() ?? args.budget_delta.clone() }
+    let top_n = if explicit.top { args.top } else { cfg.top ?? args.top }
+    let show_tree = if explicit.tree { args.tree } else { cfg.tree ?? args.tree }
+    let check_mode = if explicit.check { args.check || args.quiet } else { cfg.check ?? (args.check || args.quiet) }
+    let model_str = if explicit.model { args.model.clone() } else { cfg.model.clone() ?? args.model.clone() }
+    let price_str = if explicit.price_per_1m { args.price_per_1m.clone() } else { "" }
+    let cfg_price_cents: Option<u64> = if explicit.price_per_1m { .None } else { cfg.price_cents_per_1m }
+    let exact_str = if explicit.exact { args.exact.clone() } else { cfg.exact.clone() ?? args.exact.clone() }
+    let vocab_str = if explicit.vocab { args.vocab.clone() } else { cfg.vocab.clone() ?? args.vocab.clone() }
+    let hidden = if explicit.hidden { args.hidden } else { cfg.hidden ?? args.hidden }
+    let no_ignore = if explicit.no_ignore { args.no_ignore } else { cfg.no_ignore ?? args.no_ignore }
+    let follow_symlinks = if explicit.follow_symlinks { args.follow_symlinks } else { cfg.follow_symlinks ?? args.follow_symlinks }
+    let tracked = if explicit.tracked { args.tracked } else { cfg.tracked ?? args.tracked }
+    let agents_mode = if explicit.agents { args.agents } else { cfg.agents ?? args.agents }
+    let include_global = if explicit.include_global { args.include_global } else { cfg.include_global ?? args.include_global }
+
+    if args.list_models {
+        if !write_stdout(btok_core.models.format_model_table_with(cfg.models)) { return .Exit { code: 2 } }
+        return .Exit { code: 0 }
+    }
+
+    let .Some(fmt) = parse_format(fmt_str, as_json) else {
+        std.sys.Stdio.eprintln("btok: unknown format '$fmt_str' (expected table, json, md, or toon)")
         return .Exit { code: 2 }
     }
 
     let (ctx_win, has_price, price_cents, model_name) = try {
-        resolve_model_and_context(args)?
+        resolve_model_and_context(model_str, context_str, price_str, cfg_price_cents, cfg.models)?
     } catch {
         std.Malformed { at } => {
             if at == 1 {
-                std.sys.Stdio.eprintln("btok: unknown model '${args.model}' (run --list-models)")
+                std.sys.Stdio.eprintln("btok: unknown model '$model_str' (run --list-models)")
             } else if at == 2 {
-                std.sys.Stdio.eprintln("btok: invalid --context value '${args.context}'")
+                std.sys.Stdio.eprintln("btok: invalid --context value '$context_str'")
             } else {
-                std.sys.Stdio.eprintln("btok: invalid --price-per-1m value '${args.price_per_1m}'")
+                std.sys.Stdio.eprintln("btok: invalid --price-per-1m value '$price_str'")
             }
             return .Exit { code: 2 }
         },
     }
 
     let budget: Option<u64> = .None
-    if args.budget.len() > 0 {
-        let .Some(b) = btok_core.tree.parse_token_count(args.budget) else {
-            std.sys.Stdio.eprintln("btok: invalid --budget value '${args.budget}'")
+    if budget_str.len() > 0 {
+        let .Some(b) = btok_core.tree.parse_token_count(budget_str) else {
+            std.sys.Stdio.eprintln("btok: invalid --budget value '$budget_str'")
             return .Exit { code: 2 }
         }
         budget = .Some(b)
     }
 
     let max_file_tokens: Option<u64> = .None
-    if args.max_file_tokens.len() > 0 {
-        let .Some(m) = btok_core.tree.parse_token_count(args.max_file_tokens) else {
-            std.sys.Stdio.eprintln("btok: invalid --max-file-tokens value '${args.max_file_tokens}'")
+    if max_file_str.len() > 0 {
+        let .Some(m) = btok_core.tree.parse_token_count(max_file_str) else {
+            std.sys.Stdio.eprintln("btok: invalid --max-file-tokens value '$max_file_str'")
             return .Exit { code: 2 }
         }
         max_file_tokens = .Some(m)
     }
 
     let budget_delta: Option<u64> = .None
-    if args.budget_delta.len() > 0 {
-        let .Some(d) = btok_core.tree.parse_token_count(args.budget_delta) else {
-            std.sys.Stdio.eprintln("btok: invalid --budget-delta value '${args.budget_delta}'")
+    if budget_delta_str.len() > 0 {
+        let .Some(d) = btok_core.tree.parse_token_count(budget_delta_str) else {
+            std.sys.Stdio.eprintln("btok: invalid --budget-delta value '$budget_delta_str'")
             return .Exit { code: 2 }
         }
         budget_delta = .Some(d)
@@ -244,11 +287,11 @@ pub fn run_dispatch(raw_args: Vec<str>) -> Dispatch needs { std.sys.Fs, std.sys.
         },
     }
 
-    let mode = if args.exact.len() > 0 { args.exact.clone() } else { "~est" }
+    let mode = if exact_str.len() > 0 { exact_str.clone() } else { "~est" }
     let maybe_vocab: Option<btok_core.tok_bpe.Vocab> = .None
-    if args.exact.len() > 0 {
+    if exact_str.len() > 0 {
         let v = try {
-            btok.vocab.load(args.exact, args.vocab, args.allow_unverified_vocab, sip_key)?
+            btok.vocab.load(exact_str, vocab_str, args.allow_unverified_vocab, sip_key)?
         } catch {
             btok.vocab.LoadError.MissingVocab { name } => {
                 std.sys.Stdio.eprintln("btok: vocab '$name' not found; pass --vocab PATH or set BTOK_VOCAB_DIR")
@@ -270,17 +313,19 @@ pub fn run_dispatch(raw_args: Vec<str>) -> Dispatch needs { std.sys.Fs, std.sys.
         maybe_vocab = .Some(move v)
     }
 
-    let files = if args.agents {
+    let files = if agents_mode {
         let root = if args.paths.len() > 0 { args.paths[0].clone() } else { "." }
-        btok.discover.collect_agent_paths(root, args.include_global)
+        let extra = if no_ignore { Vec.new<str>() } else { cfg.ignore }
+        btok.discover.collect_agent_paths(root, include_global, extra)
     } else {
         let dopts = btok.discover.DiscoverOptions {
             paths: args.paths,
-            tracked: args.tracked,
+            tracked: tracked,
             from_stdin: args.stdin,
-            hidden: args.hidden,
-            no_ignore: args.no_ignore,
-            follow_symlinks: args.follow_symlinks,
+            hidden: hidden,
+            no_ignore: no_ignore,
+            follow_symlinks: follow_symlinks,
+            extra_ignores: cfg.ignore,
         }
         try {
             btok.discover.collect_paths(dopts)?
@@ -317,12 +362,12 @@ pub fn run_dispatch(raw_args: Vec<str>) -> Dispatch needs { std.sys.Fs, std.sys.
         has_price: has_price,
         price_cents_per_1m: price_cents,
         model_name: model_name.clone(),
-        top_n: args.top,
-        show_tree: args.tree,
+        top_n: top_n,
+        show_tree: show_tree,
     }
 
     if args.tui {
-        let filtered = if args.agents {
+        let filtered = if agents_mode {
             let kept = Vec.new<btok_core.tree.FileRecord>()
             for r in records {
                 if btok_core.agents.classify(r.path).is_some() {
@@ -333,7 +378,7 @@ pub fn run_dispatch(raw_args: Vec<str>) -> Dispatch needs { std.sys.Fs, std.sys.
         } else {
             records
         }
-        let title = if args.agents { "btok --agents" } else { "btok" }
+        let title = if agents_mode { "btok --agents" } else { "btok" }
         let st = btok.tui.ExplorerState {
             records: move filtered,
             current_dir: ".",
@@ -355,7 +400,7 @@ pub fn run_dispatch(raw_args: Vec<str>) -> Dispatch needs { std.sys.Fs, std.sys.
         return .LaunchTui { state: move st }
     }
 
-    if args.agents {
+    if agents_mode {
         let arep = btok_core.agents.build_report(records, ropts)
         if check_mode {
             if !arep.all_gates_passed {

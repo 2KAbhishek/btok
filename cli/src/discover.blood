@@ -1,4 +1,4 @@
-/// File discovery using Blood's `pkg/walk` (`.gitignore` / `.ignore` / `.btokignore`),
+/// File discovery using Blood's `pkg/walk` (`.gitignore` / `.ignore` + `.btok.toml` `ignore`),
 /// `pkg/git` (`--tracked`), explicit paths, and `--stdin`.
 namespace btok.discover
 
@@ -9,6 +9,7 @@ pub struct DiscoverOptions {
     hidden: bool,
     no_ignore: bool,
     follow_symlinks: bool,
+    extra_ignores: Vec<str>,
 }
 
 pub fn DiscoverOptions.default() -> DiscoverOptions {
@@ -19,24 +20,8 @@ pub fn DiscoverOptions.default() -> DiscoverOptions {
         hidden: false,
         no_ignore: false,
         follow_symlinks: false,
+        extra_ignores: Vec.new<str>(),
     }
-}
-
-fn load_btokignore(root: str) -> Vec<walk.Glob> needs { std.sys.Fs } {
-    let out = Vec.new<walk.Glob>()
-    let ignore_path = std.path.join(root, ".btokignore")
-    let text = std.sys.Fs.read_text(ignore_path) ?? ""
-    if text.len() == 0 {
-        return out
-    }
-    for line in text.lines() {
-        let t = line.trim()
-        if t.len() == 0 || t.starts_with("#") {
-            continue
-        }
-        out.push(walk.Glob.parse(t))
-    }
-    out
 }
 
 /// Discover file paths according to `opts`.
@@ -85,9 +70,8 @@ pub fn collect_paths(opts: DiscoverOptions) -> Vec<str> needs { std.sys.Fs, std.
     if opts.no_ignore {
         wopts.gitignore = .Never
     } else {
-        let extra = load_btokignore(roots[0])
-        for g in extra {
-            wopts.excludes.push(g.clone())
+        for pat in opts.extra_ignores {
+            wopts.excludes.push(walk.Glob.parse(pat))
         }
     }
 
@@ -103,7 +87,7 @@ pub fn collect_paths(opts: DiscoverOptions) -> Vec<str> needs { std.sys.Fs, std.
     result
 }
 
-fn collect_matching_agents_in(root: str, mut out: Vec<str>, mut seen: Set<str>) needs { std.sys.Fs } {
+fn collect_matching_agents_in(root: str, extra_ignores: [str], mut out: Vec<str>, mut seen: Set<str>) needs { std.sys.Fs } {
     if !(std.sys.Fs.exists(root) ?? false) {
         return
     }
@@ -117,6 +101,9 @@ fn collect_matching_agents_in(root: str, mut out: Vec<str>, mut seen: Set<str>) 
     wopts.excludes.push(walk.Glob.parse(".git"))
     wopts.excludes.push(walk.Glob.parse("dist"))
     wopts.excludes.push(walk.Glob.parse("build"))
+    for pat in extra_ignores {
+        wopts.excludes.push(walk.Glob.parse(pat))
+    }
 
     let w = walk.Walk.new(wopts)
     loop () {
@@ -136,27 +123,27 @@ fn collect_matching_agents_in(root: str, mut out: Vec<str>, mut seen: Set<str>) 
 /// `.cursor`, `.github`, `.opencode`, `.claude`). When `include_global` is true,
 /// also scans user configs under `$XDG_CONFIG_HOME/opencode`, `$HOME/.config/opencode`,
 /// and `$HOME/.claude`.
-pub fn collect_agent_paths(root: str, include_global: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+pub fn collect_agent_paths(root: str, include_global: bool, extra_ignores: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     let out = Vec.new<str>()
     let seen = Set.new<str>()
-    collect_matching_agents_in(root, mut out, mut seen)
+    collect_matching_agents_in(root, extra_ignores, mut out, mut seen)
 
     // Ensure known dot-dirs under root are explicitly checked even if ignored.
     for dd in btok_core.agents.known_dot_dirs() {
         let sub = std.path.join(root, dd)
-        collect_matching_agents_in(sub, mut out, mut seen)
+        collect_matching_agents_in(sub, extra_ignores, mut out, mut seen)
     }
 
     if include_global {
         if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
             if xdg.len() > 0 {
-                collect_matching_agents_in(std.path.join(xdg, "opencode"), mut out, mut seen)
+                collect_matching_agents_in(std.path.join(xdg, "opencode"), extra_ignores, mut out, mut seen)
             }
         }
         if std.sys.Env.var("HOME") is .Some(home) {
             if home.len() > 0 {
-                collect_matching_agents_in(std.path.join(home, ".config/opencode"), mut out, mut seen)
-                collect_matching_agents_in(std.path.join(home, ".claude"), mut out, mut seen)
+                collect_matching_agents_in(std.path.join(home, ".config/opencode"), extra_ignores, mut out, mut seen)
+                collect_matching_agents_in(std.path.join(home, ".claude"), extra_ignores, mut out, mut seen)
             }
         }
     }
