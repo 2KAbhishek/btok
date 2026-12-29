@@ -188,6 +188,18 @@ test "model presets lookup, price parsing, and cost formatting" {
     assert btok_core.models.format_cost(100000, 200) == "$0.20"
     assert btok_core.models.format_cost(2000, 200) == "$0.0040"
     assert btok_core.models.format_model_table().contains("2026-12")
+
+    let extras = [
+        btok_core.models.ModelPreset { id: "claude-sonnet-5.6", alias: "", context_window: 500000, input_cents_per_1m: 150 },
+        btok_core.models.ModelPreset { id: "my-local-model", alias: "local", context_window: 128000, input_cents_per_1m: 0 },
+    ]
+    let .Some(ov) = btok_core.models.lookup_with("sonnet", extras) else { assert false; return }
+    assert ov.context_window == 500000
+    assert ov.input_cents_per_1m == 150
+    let .Some(loc) = btok_core.models.lookup_with("local", extras) else { assert false; return }
+    assert loc.id == "my-local-model"
+    assert loc.input_cents_per_1m == 0
+    assert btok_core.models.format_model_table_with(extras).contains("my-local-model")
 }
 
 test "agent classifier separates always-loaded and on-demand prompt tax" {
@@ -200,7 +212,7 @@ test "agent classifier separates always-loaded and on-demand prompt tax" {
     assert btok_core.agents.classify("src/main.blood").is_none()
 
     let .Some(a1) = btok_core.analyze_est("AGENTS.md", b"# rules\nBe concise and verify every change.\n") else { assert false; return }
-    let .Some(a2) = btok_core.analyze_est(".cursor/rules/ts.mdc", b"Use strict TypeScript.\n") else { assert false; return }
+    let .Some(a2) = btok_core.analyze_est("very/deeply/nested/workspace/dir/project/.cursor/rules/typescript.mdc", b"Use strict TypeScript.\n") else { assert false; return }
     let .Some(a3) = btok_core.analyze_est("src/app.ts", b"export const x = 1\n") else { assert false; return }
 
     let opts = btok_core.tree.ReportOptions {
@@ -223,4 +235,15 @@ test "agent classifier separates always-loaded and on-demand prompt tax" {
     assert tbl.contains("100 turns")
     assert tbl.contains("Always-loaded")
     assert tbl.contains("On-demand")
+    let col1: u64 = 0
+    let col2: u64 = 0
+    for line in std.text.lines(tbl) {
+        if line.contains("AGENTS.md") {
+            col1 = line.len()
+        }
+        if line.contains("typescript.mdc") {
+            col2 = line.len()
+        }
+    }
+    assert col1 > 0 && col1 == col2
 }

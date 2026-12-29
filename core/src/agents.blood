@@ -288,6 +288,17 @@ pub fn render(rep: AgentReport, fmt: btok_core.Format) -> str {
                 let label = if rep.model_name.len() > 0 { rep.model_name } else { "custom" }
                 out.push_str(" Cost ($label): $c1 / turn  ·  $c100 / 100 turns\n")
             }
+            let path_col: u64 = 42
+            for f in rep.always_files {
+                if f.path.len() > path_col {
+                    path_col = f.path.len()
+                }
+            }
+            for f in rep.on_demand_files {
+                if f.path.len() > path_col {
+                    path_col = f.path.len()
+                }
+            }
             out.push_str("\n Always-loaded (${rep.always_files.len()} file(s), $tax_tok tok):\n")
             if rep.always_files.len() == 0 {
                 out.push_str("   (none)\n")
@@ -295,7 +306,7 @@ pub fn render(rep: AgentReport, fmt: btok_core.Format) -> str {
                 for f in rep.always_files {
                     let over = if rep.has_max_file_tokens && f.tokens > rep.max_file_tokens { " [OVER]" } else { "" }
                     out.push_str("   ")
-                    pad_r(mut out, f.path, 42)
+                    pad_r(mut out, f.path, path_col)
                     out.push_str("  ")
                     pad_l(mut out, btok_core.tree.format_compact(f.tokens), 8)
                     out.push_str(" tok$over\n")
@@ -308,7 +319,7 @@ pub fn render(rep: AgentReport, fmt: btok_core.Format) -> str {
                 for f in rep.on_demand_files {
                     let over = if rep.has_max_file_tokens && f.tokens > rep.max_file_tokens { " [OVER]" } else { "" }
                     out.push_str("   ")
-                    pad_r(mut out, f.path, 42)
+                    pad_r(mut out, f.path, path_col)
                     out.push_str("  ")
                     pad_l(mut out, btok_core.tree.format_compact(f.tokens), 8)
                     out.push_str(" tok$over\n")

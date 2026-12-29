@@ -2,6 +2,7 @@
 /// Uses integer cents per 1M input tokens so math is exact and Wasm-friendly.
 namespace btok_core.models
 
+@derive(std.Json)
 pub struct ModelPreset {
     id: str,
     alias: str,
@@ -28,18 +29,55 @@ pub fn presets() -> Vec<ModelPreset> {
     ]
 }
 
-/// Look up a model preset by exact ID or short alias (case-insensitive).
-pub fn lookup(raw: str) -> Option<ModelPreset> {
+/// Merge custom/overridden presets on top of built-ins (case-insensitive match by `id`).
+pub fn merge_presets(extras: [ModelPreset]) -> Vec<ModelPreset> {
+    let out = presets()
+    for ex in extras {
+        let ex_id = btok_core.lang.lower_ascii(ex.id.trim())
+        let ex_alias = btok_core.lang.lower_ascii(ex.alias.trim())
+        let replaced = false
+        for i in 0..out.len() {
+            if btok_core.lang.lower_ascii(out[i].id) == ex_id {
+                out[i] = ModelPreset {
+                    id: ex_id.clone(),
+                    alias: if ex_alias.len() > 0 { ex_alias.clone() } else { out[i].alias.clone() },
+                    context_window: ex.context_window,
+                    input_cents_per_1m: ex.input_cents_per_1m,
+                }
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            out.push(ModelPreset {
+                id: ex_id,
+                alias: ex_alias,
+                context_window: ex.context_window,
+                input_cents_per_1m: ex.input_cents_per_1m,
+            })
+        }
+    }
+    out
+}
+
+/// Look up a model preset by exact ID or short alias (case-insensitive),
+/// searching `extras` merged on top of built-in presets.
+pub fn lookup_with(raw: str, extras: [ModelPreset]) -> Option<ModelPreset> {
     let q = btok_core.lang.lower_ascii(raw.trim())
     if q.len() == 0 {
         return .None
     }
-    for p in presets() {
+    for p in merge_presets(extras) {
         if q == p.id || (p.alias.len() > 0 && q == p.alias) {
             return .Some(p.clone())
         }
     }
     .None
+}
+
+/// Look up a built-in model preset by exact ID or short alias (case-insensitive).
+pub fn lookup(raw: str) -> Option<ModelPreset> {
+    lookup_with(raw, [])
 }
 
 /// Parse a USD price per 1M tokens (e.g. "2.50", "$0.10", "4") into integer cents.
@@ -141,35 +179,53 @@ fn pad_l(mut out: std.bytes.Bytes, s: str, w: u64) {
     out.push_str(s)
 }
 
-/// Format the `--list-models` table (offline, pinned to 2026-12 pricing).
-pub fn format_model_table() -> str {
+/// Format the `--list-models` table with optional config overrides/custom presets.
+pub fn format_model_table_with(extras: [ModelPreset]) -> str {
+    let all = merge_presets(extras)
+    let id_col: u64 = 20
+    let alias_col: u64 = 14
+    for p in all {
+        if p.id.len() > id_col { id_col = p.id.len() }
+        if p.alias.len() > alias_col { alias_col = p.alias.len() }
+    }
+    let sep_len = id_col + alias_col + 24
+
     let out = std.bytes.Bytes.with_capacity(1024)
-    out.push_str("Built-in model presets (input prices as of 2026-12, offline):\n\n ")
-    pad_r(mut out, "Model ID", 20)
+    if extras.len() > 0 {
+        out.push_str("Model presets (built-in input prices as of 2026-12 + config overrides, offline):\n\n ")
+    } else {
+        out.push_str("Built-in model presets (input prices as of 2026-12, offline):\n\n ")
+    }
+    pad_r(mut out, "Model ID", id_col)
     out.push_str("  ")
-    pad_r(mut out, "Alias", 14)
+    pad_r(mut out, "Alias", alias_col)
     out.push_str("  ")
     pad_l(mut out, "Input $/1M", 10)
     out.push_str("  ")
     pad_l(mut out, "Context", 8)
     out.push_str("\n ")
-    for _ in 0..58 {
+    for _ in 0..sep_len {
         out.push_str("─")
     }
     out.push_str("\n")
 
-    for p in presets() {
+    for p in all {
         let alias = if p.alias.len() > 0 { p.alias } else { "-" }
         out.push_str(" ")
-        pad_r(mut out, p.id, 20)
+        pad_r(mut out, p.id, id_col)
         out.push_str("  ")
-        pad_r(mut out, alias, 14)
+        pad_r(mut out, alias, alias_col)
         out.push_str("  ")
         pad_l(mut out, format_rate_cents(p.input_cents_per_1m), 10)
         out.push_str("  ")
         pad_l(mut out, btok_core.tree.format_compact(p.context_window), 8)
         out.push_str("\n")
     }
-    out.push_str("\nOverride with --context <N> or --price-per-1m <USD>.\n")
+    out.push_str("\nOverride with --context <N>, --price-per-1m <USD>, or [models.<name>] in .btok.toml.\n")
     out.to_str() ?? ""
+}
+
+/// Format the `--list-models` table (offline, pinned to 2026-12 pricing).
+pub fn format_model_table() -> str {
+    format_model_table_with([])
 }
