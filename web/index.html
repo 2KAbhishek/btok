@@ -61,6 +61,11 @@ pub fn greet(name: str) -> str {
       </div>
 
       <div class="opts-row">
+        <label title="Built-in input prices as of 2026-12">Model
+          <select id="opt-model">
+            <option value="">None</option>
+          </select>
+        </label>
         <label>Context window <input id="opt-ctx" type="text" value="200k" /></label>
         <label>Budget <input id="opt-budget" type="text" placeholder="optional (e.g. 128k)" /></label>
         <label>Top N <input id="opt-top" type="number" min="0" max="50" value="10" /></label>

@@ -29,3 +29,18 @@ pub fn btok_analyze_file(path: [u8], data: [u8], mut out: [u8]) -> u32 {
     }
     n.to_u32()
 }
+
+/// Write built-in Dec 2026 model presets as JSON into `out`.
+/// Returns number of bytes written, or `0` if buffer is too small.
+@export("btok_models_json")
+pub fn btok_models_json(mut out: [u8]) -> u32 {
+    let encoded = std.json.encode(btok_core.models.presets())
+    let n = encoded.len()
+    if n > out.len() {
+        return 0
+    }
+    for i in 0..n {
+        out[i] = encoded.byte(i)
+    }
+    n.to_u32()
+}

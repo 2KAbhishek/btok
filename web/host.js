@@ -3,8 +3,33 @@ const decoder = new TextDecoder();
 
 let wasm = null;
 let lastRecords = [];
+let modelPresets = [];
 
 const $ = (id) => document.getElementById(id);
+
+function loadModels() {
+  if (!wasm || typeof wasm.btok_models_json !== "function") return;
+  const outCap = 8192;
+  const oPtr = wasm.blood_alloc(outCap, 16) >>> 0;
+  if (!oPtr) return;
+  try {
+    const written = wasm.btok_models_json(oPtr, outCap) >>> 0;
+    if (written === 0) return;
+    const view = new Uint8Array(wasm.memory.buffer, oPtr, written);
+    modelPresets = JSON.parse(decoder.decode(view));
+    const sel = $("opt-model");
+    sel.innerHTML = `<option value="">None</option>`;
+    for (const p of modelPresets) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      const rate = `$${(p.input_cents_per_1m / 100).toFixed(2)}/1M`;
+      opt.textContent = p.alias ? `${p.alias} (${rate})` : `${p.id} (${rate})`;
+      sel.appendChild(opt);
+    }
+  } finally {
+    wasm.blood_free(oPtr, outCap);
+  }
+}
 
 async function initWasm() {
   const res = await fetch("./btok_core.wasm");
@@ -21,6 +46,7 @@ async function initWasm() {
     badge = `${(gz.byteLength / 1024).toFixed(1)} KB gzipped`;
   }
   $("wasm-badge").textContent = badge;
+  loadModels();
   runPaste();
 }
 
@@ -71,6 +97,14 @@ const fmtCompact = (n) =>
 
 const fmtPct = (n, d) => (d > 0 ? `${((n / d) * 100).toFixed(1)}%` : "0.0%");
 
+function formatCost(tokens, centsPer1m) {
+  if (tokens === 0 || centsPer1m === 0) return "$0.00";
+  const tenK = Math.floor((tokens * centsPer1m + 5000) / 10000);
+  if (tenK < 100) return `$0.00${String(tenK).padStart(2, "0")}`;
+  const cents = Math.floor((tokens * centsPer1m + 500000) / 1000000);
+  return `$${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, "0")}`;
+}
+
 function toonQuote(s) {
   if (!s || /^\s|\s$/.test(s) || /^(true|false|null|-?\d+(\.\d+)?)$/.test(s) || /[,:"\\\[\]{}\r\n\t]/.test(s)) {
     return JSON.stringify(s);
@@ -79,7 +113,9 @@ function toonQuote(s) {
 }
 
 function buildReport(records) {
-  const ctx = parseTokenCount($("opt-ctx").value) || 200000;
+  const modelId = $("opt-model").value;
+  const preset = modelPresets.find((p) => p.id === modelId) || null;
+  const ctx = parseTokenCount($("opt-ctx").value) || (preset ? preset.context_window : 200000);
   const budget = parseTokenCount($("opt-budget").value);
   const topN = Math.max(0, parseInt($("opt-top").value || "0", 10));
 
@@ -96,6 +132,9 @@ function buildReport(records) {
   return {
     mode: "~est",
     context_window: ctx,
+    has_price: preset !== null,
+    price_cents_per_1m: preset ? preset.input_cents_per_1m : 0,
+    model_name: preset ? preset.id : "",
     has_budget: budget !== null,
     budget: budget || 0,
     budget_passed: budget === null ? true : tokens <= budget,
@@ -112,12 +151,17 @@ function buildReport(records) {
 function renderReport(rep, fmt) {
   if (fmt === "json") return JSON.stringify(rep, null, 2);
   if (fmt === "md") {
+    const costHdr = rep.has_price ? " $/read |" : "";
+    const costAlign = rep.has_price ? " ---: |" : "";
     const lines = [
-      "| Language | Files | Code | Comment | Blank | Tokens (~est) | %Ctx |",
-      "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
-      ...rep.langs.map((l) => `| ${l.name} | ${l.files} | ${l.code} | ${l.comment} | ${l.blank} | ${l.tokens} | ${fmtPct(l.tokens, rep.context_window)} |`),
-      `| **Total** | **${rep.total_files}** | **${rep.total_code}** | **${rep.total_comment}** | **${rep.total_blank}** | **${rep.total_tokens}** | **${fmtPct(rep.total_tokens, rep.context_window)}** |`,
+      `| Language | Files | Code | Comment | Blank | Tokens (~est) | %Ctx |${costHdr}`,
+      `| :--- | ---: | ---: | ---: | ---: | ---: | ---: |${costAlign}`,
+      ...rep.langs.map((l) => `| ${l.name} | ${l.files} | ${l.code} | ${l.comment} | ${l.blank} | ${l.tokens} | ${fmtPct(l.tokens, rep.context_window)} |${rep.has_price ? ` ${formatCost(l.tokens, rep.price_cents_per_1m)} |` : ""}`),
+      `| **Total** | **${rep.total_files}** | **${rep.total_code}** | **${rep.total_comment}** | **${rep.total_blank}** | **${rep.total_tokens}** | **${fmtPct(rep.total_tokens, rep.context_window)}** |${rep.has_price ? ` **${formatCost(rep.total_tokens, rep.price_cents_per_1m)}** |` : ""}`,
     ];
+    if (rep.has_price) {
+      lines.push("", `*Pricing: \`${rep.model_name}\` ($${(rep.price_cents_per_1m / 100).toFixed(2)}/1M input, as of 2026-12)*`);
+    }
     if (rep.top_files.length) {
       lines.push("", "### Top token-heavy files", "", "| # | File | Tokens | Share | Tag |", "| ---: | :--- | ---: | ---: | :--- |");
       rep.top_files.forEach((f, i) => lines.push(`| ${i + 1} | \`${f.path}\` | ${f.tokens} | ${fmtPct(f.tokens, rep.total_tokens)} | ${f.is_lockfile ? "lockfile" : ""} |`));
@@ -128,6 +172,7 @@ function renderReport(rep, fmt) {
     const lines = [
       `mode: ${toonQuote(rep.mode)}`,
       `context_window: ${rep.context_window}`,
+      ...(rep.has_price ? [`model: ${toonQuote(rep.model_name)}`, `price_cents_per_1m: ${rep.price_cents_per_1m}`] : []),
       ...(rep.has_budget ? [`budget: ${rep.budget}`, `budget_passed: ${rep.budget_passed}`] : []),
       "totals:",
       `  files: ${rep.total_files}`,
@@ -143,13 +188,17 @@ function renderReport(rep, fmt) {
   const padR = (s, w) => s + " ".repeat(Math.max(0, w - s.length));
   const padL = (s, w) => " ".repeat(Math.max(0, w - s.length)) + s;
   const wL = Math.max(12, ...rep.langs.map((l) => l.name.length));
-  const hdr = ` ${padR("Language", wL)}  ${padL("Files", 6)}  ${padL("Code", 8)}  ${padL("Comment", 8)}  ${padL("Blank", 7)}  ${padL("Tokens (~est)", 13)}  ${padL("%Ctx", 7)}`;
+  const costHdr = rep.has_price ? `  ${padL("$/read", 9)}` : "";
+  const hdr = ` ${padR("Language", wL)}  ${padL("Files", 6)}  ${padL("Code", 8)}  ${padL("Comment", 8)}  ${padL("Blank", 7)}  ${padL("Tokens (~est)", 13)}  ${padL("%Ctx", 7)}${costHdr}`;
   const sep = " " + "─".repeat(hdr.length - 1);
   const rows = rep.langs.map(
-    (l) => ` ${padR(l.name, wL)}  ${padL(`${l.files}`, 6)}  ${padL(fmtCompact(l.code), 8)}  ${padL(fmtCompact(l.comment), 8)}  ${padL(fmtCompact(l.blank), 7)}  ${padL(fmtCompact(l.tokens), 13)}  ${padL(fmtPct(l.tokens, rep.context_window), 7)}`
+    (l) => ` ${padR(l.name, wL)}  ${padL(`${l.files}`, 6)}  ${padL(fmtCompact(l.code), 8)}  ${padL(fmtCompact(l.comment), 8)}  ${padL(fmtCompact(l.blank), 7)}  ${padL(fmtCompact(l.tokens), 13)}  ${padL(fmtPct(l.tokens, rep.context_window), 7)}${rep.has_price ? `  ${padL(formatCost(l.tokens, rep.price_cents_per_1m), 9)}` : ""}`
   );
-  const tot = ` ${padR("Total", wL)}  ${padL(`${rep.total_files}`, 6)}  ${padL(fmtCompact(rep.total_code), 8)}  ${padL(fmtCompact(rep.total_comment), 8)}  ${padL(fmtCompact(rep.total_blank), 7)}  ${padL(fmtCompact(rep.total_tokens), 13)}  ${padL(fmtPct(rep.total_tokens, rep.context_window), 7)}`;
+  const tot = ` ${padR("Total", wL)}  ${padL(`${rep.total_files}`, 6)}  ${padL(fmtCompact(rep.total_code), 8)}  ${padL(fmtCompact(rep.total_comment), 8)}  ${padL(fmtCompact(rep.total_blank), 7)}  ${padL(fmtCompact(rep.total_tokens), 13)}  ${padL(fmtPct(rep.total_tokens, rep.context_window), 7)}${rep.has_price ? `  ${padL(formatCost(rep.total_tokens, rep.price_cents_per_1m), 9)}` : ""}`;
   const out = [hdr, sep, ...rows, sep, tot];
+  if (rep.has_price) {
+    out.push(` Pricing: ${rep.model_name} ($${(rep.price_cents_per_1m / 100).toFixed(2)}/1M input, ctx ${fmtCompact(rep.context_window)}, as of 2026-12)`);
+  }
   if (rep.top_files.length) {
     out.push("", " Top token-heavy files:");
     rep.top_files.forEach((f, i) => {
@@ -166,9 +215,10 @@ function updateView() {
   const rep = buildReport(lastRecords);
   const fmt = $("opt-format").value;
   $("output").textContent = renderReport(rep, fmt);
+  const costNote = rep.has_price ? ` · ${formatCost(rep.total_tokens, rep.price_cents_per_1m)}/read` : "";
   const status = rep.has_budget
-    ? `<span class="${rep.budget_passed ? "status-ok" : "status-fail"}">${rep.budget_passed ? "PASS" : "FAIL"} (${fmtCompact(rep.total_tokens)} / ${fmtCompact(rep.budget)})</span>`
-    : `<span>${fmtCompact(rep.total_tokens)} tok (${fmtPct(rep.total_tokens, rep.context_window)} of ${fmtCompact(rep.context_window)})</span>`;
+    ? `<span class="${rep.budget_passed ? "status-ok" : "status-fail"}">${rep.budget_passed ? "PASS" : "FAIL"} (${fmtCompact(rep.total_tokens)} / ${fmtCompact(rep.budget)}${costNote})</span>`
+    : `<span>${fmtCompact(rep.total_tokens)} tok (${fmtPct(rep.total_tokens, rep.context_window)} of ${fmtCompact(rep.context_window)}${costNote})</span>`;
   $("summary-bar").innerHTML = `<span>${rep.total_files} file(s) · ${fmtCompact(rep.total_code)} code lines</span>${status}`;
 }
 
@@ -267,6 +317,11 @@ $("btn-gh-scan").addEventListener("click", scanGitHub);
 $("file-picker").addEventListener("change", (e) => handleFileList(e.target.files));
 $("dir-picker").addEventListener("change", (e) => handleFileList(e.target.files));
 ["opt-ctx", "opt-budget", "opt-top", "opt-format"].forEach((id) => $(id).addEventListener("input", updateView));
+$("opt-model").addEventListener("change", () => {
+  const preset = modelPresets.find((p) => p.id === $("opt-model").value);
+  if (preset) $("opt-ctx").value = fmtCompact(preset.context_window);
+  updateView();
+});
 $("btn-copy").addEventListener("click", async () => {
   await navigator.clipboard.writeText($("output").textContent);
   $("btn-copy").textContent = "Copied!";
