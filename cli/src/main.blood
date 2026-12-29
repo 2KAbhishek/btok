@@ -2,7 +2,7 @@
 /// Exit codes: 0 pass, 1 guardrail failed, 2 CLI/IO error.
 namespace btok
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.3.0"
 
 @derive(cli.Command)
 pub struct Args {

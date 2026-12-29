@@ -26,7 +26,7 @@
 
 Love `tokei`, but keep hitting LLM context limits and wondering which files are eating your tokens? Well, me too!
 
-`btok` is a fast, zero-dependency CLI written in pure [Blood](https://github.com/anomalyco/blood) that counts lines of code (`code`, `comment`, `blank`), LLM tokens, AI prompt tax, and CI context-window budgets in a single **2.1 MB** native binary — plus a **19.0 KB gzipped** freestanding WebAssembly demo you can **[try live in your browser](https://2kabhishek.github.io/btok/)**.
+`btok` is a fast, zero-dependency CLI written in pure [Blood](https://github.com/anomalyco/blood) that counts lines of code (`code`, `comment`, `blank`), LLM tokens, AI prompt tax, and CI context-window budgets in a single **2.5 MB** native binary — plus a **20.5 KB gzipped** freestanding WebAssembly demo you can **[try live in your browser](https://2kabhishek.github.io/btok/)**.
 
 ```text
 $ btok --model sonnet --top 3 --tree .
@@ -60,14 +60,15 @@ $ btok --model sonnet --top 3 --tree .
 ## ✨ Features
 
 - **LOC + LLM Tokens Together**: Counts `code`, `comment` (nested block comments and Python docstrings included), `blank`, tokens, and `%Ctx` against a default `200k` context window across ~45 languages
+- **Single Config File (`.btok.toml`)**: One strictly validated TOML file (plus global `$XDG_CONFIG_HOME/btok/config.toml`) for CLI defaults, `ignore = [...]` patterns (replaces `.btokignore`), and custom/overridden `[models.<name>]` presets — stops upward discovery at `.git`
 - **Two-Tier Tokenization (TLS-Free Runtime)**: Ships a fast, O(1)-memory UTF-8 estimator (`~est`) safe on huge minified files, plus optional exact BPE (`o200k_base` / `cl100k_base`) via local `.tiktoken` vocab files
 - **Prompt-Tax Auditor (`--agents`)**: Auto-scans `.cursor/`, `.github/`, `.opencode/`, and `.claude/` (plus opt-in `--global`), splits `always-loaded` vs `on-demand` instruction files, and estimates **1-turn** & **100-turn** cost
-- **Offline Model Presets (`--model`)**: Built-in aliases and input rates (as of 2026-12) for Claude, GPT, and Gemini (`--list-models`), with an opt-in `$/read` column and explicit `--context` / `--price-per-1m` overrides
+- **Offline Model Presets (`--model`)**: Built-in aliases and input rates (as of 2026-12) for Claude, GPT, and Gemini (`--list-models`), with an opt-in `$/read` column, custom `[models.*]` presets in `.btok.toml`, and explicit `--context` / `--price-per-1m` overrides
 - **Interactive Explorer (`--tui`)**: `ncdu`-style terminal UI built on Blood's `pkg/tui` with drill-down (`Enter`/`l`), up (`h`/`Backspace`), sort (`t`/`c`/`n`), live filter (`/`), open in `$EDITOR` (`e`), `[lockfile]`/`[OVER]` tags, and `--agents --tui`
-- **CI Guardrails & GitHub Action**: `--budget`, `--max-file-tokens`, `--diff --budget-delta`, and `--check` (silent exit `0`, 1-line summary of **all** failed gates on exit `1`) — plus a composite `uses: 2KAbhishek/btok@v0.2.0` Action with step summaries and sticky PR comments
-- **Smart Discovery**: Powered by Blood's `pkg/walk` and `pkg/git` — honors `.gitignore`, `.ignore`, global ignore, and `.btokignore`, skips binaries via null-byte sniffing, tags lockfiles in `--top`, and supports `--tracked` and `--stdin`
+- **CI Guardrails & GitHub Action**: `--budget`, `--max-file-tokens`, `--diff --budget-delta`, and `--check` (silent exit `0`, 1-line summary of **all** failed gates on exit `1`) — plus a composite `uses: 2KAbhishek/btok@v0` Action with step summaries and sticky PR comments
+- **Smart Discovery**: Powered by Blood's `pkg/walk` and `pkg/git` — honors `.gitignore`, `.ignore`, global ignore, and `.btok.toml` `ignore` lists, skips binaries via null-byte sniffing, tags lockfiles in `--top`, and supports `--tracked` and `--stdin`
 - **4 Output Formats + Completions**: Aligned terminal table (default), `--json`, `--format md`, and spec-compliant **`--format toon`** ([toon-format/spec](https://github.com/toon-format/spec)), plus `btok --completions bash|zsh|fish`
-- **Freestanding Wasm Browser Demo**: `46 KB` raw / **`19.0 KB` gzipped** `btok_core.wasm` with zero host imports — **[try it live](https://2kabhishek.github.io/btok/)**, paste code, drag-and-drop folders, or scan public GitHub repo URLs
+- **Freestanding Wasm Browser Demo**: `50 KB` raw / **`20.5 KB` gzipped** `btok_core.wasm` with zero host imports — **[try it live](https://2kabhishek.github.io/btok/)**, pick a model preset for `$/read`, paste code, drag-and-drop folders, or scan public GitHub repo URLs
 
 ## ⚡ Setup
 
@@ -134,10 +135,31 @@ find src -name '*.ts' | btok --stdin          # explicit file list from stdin
 btok --completions zsh > _btok                # shell completions (bash, zsh, fish)
 ```
 
+#### ⚙️ Configuration (`.btok.toml`)
+
+`btok` uses a **single** strictly validated TOML config file (unknown keys or bad values exit `2`) — replacing separate ignore and model files. Precedence: `$XDG_CONFIG_HOME/btok/config.toml` (or `~/.config/btok/config.toml`) → nearest `.btok.toml` (stops at `.git`) → CLI flags.
+
+```toml
+model = "sonnet"
+budget = "200k"
+max_file_tokens = "8k"
+top = 10
+tree = true
+
+# Replaces .btokignore (still honors .gitignore & .ignore)
+ignore = ["dist/**", "**/*.snap"]
+
+# Custom or overridden model presets (shown in --list-models)
+[models."my-local-model"]
+alias = "local"
+price_per_1m = 0.00
+context = "128k"
+```
+
 #### 🤖 GitHub Action
 
 ```yaml
-- uses: 2KAbhishek/btok@v0.2.0
+- uses: 2KAbhishek/btok@v0 # or pin @v0.3.0
   with:
     budget: 200k
     max-file-tokens: 8k
@@ -155,6 +177,8 @@ Outputs: `passed`, `total-tokens`, `net-tokens`, `report-path`.
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--format` | `table` | Output format: `table`, `json`, `md`, `toon` (`--json` shorthand) |
+| `--config` | — | Explicit TOML config path (replaces `.btok.toml` discovery) |
+| `--no-config` | `false` | Disable global and project config loading (explicit `--config` still loads) |
 | `--model` / `--list-models` | — | Offline model preset (`sonnet`, `opus`, `gpt`, `gemini-pro`, etc.; prices as of 2026-12) |
 | `--price-per-1m` | — | Override input USD price per 1M tokens (e.g. `2.50`) |
 | `--context` | `200k` | Context window for `%Ctx` (overrides `--model` default) |
@@ -183,7 +207,7 @@ I wanted a single, zero-dependency replacement for `cloc` (no Perl dependencies!
 ### 💡 Challenges/Learnings
 
 - Enforcing `caps: []` on `core/` and `wasm/` in `workspace.blood` caught host-effect leaks at compile time — including `std.SecureMap.new()` requiring `std.sys.Random`, solved by passing a `std.crypto.SipKey` into `with_key()`.
-- Isolating `pkg/tui` and `pkg/terminal` inside `cli/` kept `core/` and `wasm/` strictly pure, so adding a full interactive TUI, model presets, prompt-tax auditor, and CI guardrails left `web/btok_core.wasm` at **46 KB raw / 19.0 KB gzipped** with zero host imports.
+- Isolating `pkg/tui`, `pkg/terminal`, and `pkg/toml` inside `cli/` kept `core/` and `wasm/` strictly pure, so exporting model presets directly to the browser demo left `web/btok_core.wasm` at **50 KB raw / 20.5 KB gzipped** with zero host imports.
 - Using Blood's `pkg/walk` and `pkg/git` avoided hand-rolling `.gitignore` and `.git/index` parsers while keeping `MemFs` and `Stdio.Capture` tests fast and deterministic.
 - Blood's linear type checking caught `terminal.WakeChannel` and `std.sync.Channel` cleanup right at compile time, solved cleanly with `defer`.
 
