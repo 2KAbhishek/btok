@@ -21,7 +21,7 @@ jobs:
             target: macos-arm64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Blood 0.0.25
         run: |
           if [ "${{ runner.os }}" = "Linux" ]; then
@@ -37,7 +37,7 @@ jobs:
           mkdir -p dist
           blood build btok.main --release -o dist/btok
           tar -czf "btok-${{ matrix.target }}.tar.gz" -C dist btok
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: btok-${{ matrix.target }}
           path: btok-${{ matrix.target }}.tar.gz
@@ -46,16 +46,32 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
       - name: Generate SHA256SUMS.txt
         run: sha256sum btok-*.tar.gz > SHA256SUMS.txt
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: |
             btok-*.tar.gz
             SHA256SUMS.txt
+
+  float-major-tag:
+    name: Update floating v0 tag
+    needs: publish
+    if: startsWith(github.ref_name, 'v0.')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Move v0 tag to released commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -fa v0 -m "btok ${GITHUB_REF_NAME}"
+          git push origin v0 --force
 
   homebrew:
     name: Update 2KAbhishek/homebrew-tap
@@ -69,7 +85,7 @@ jobs:
         run: gh release download "$TAG" -R "${{ github.repository }}" -p "SHA256SUMS.txt" --clobber
 
       - name: Checkout 2KAbhishek/homebrew-tap
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: 2KAbhishek/homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
